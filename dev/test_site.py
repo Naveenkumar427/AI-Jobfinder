@@ -1,25 +1,20 @@
 # End-to-end test of the website in a real browser, against dev/mock-server.mjs.
+# The site keeps everything in the browser (localStorage), so the checks read saved data from there.
 #   1) node dev/mock-server.mjs          (set MOCK_SITE_PORT if 8080 is taken)
 #   2) pip install playwright            (uses your installed Chrome; no browser download)
 #   3) python dev/test_site.py           (SITE_URL=http://localhost:<port>/ if you changed the port)
-import asyncio, json, os, subprocess, urllib.request
+import asyncio, json, os, urllib.request
 from playwright.async_api import async_playwright
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-WORKER = os.path.join(ROOT, 'worker')
 SITE = os.environ.get('SITE_URL', 'http://localhost:8080/'); API = os.environ.get('MOCK_API_URL', 'http://localhost:54321')
-RES = []; ERR = []
+RES = []; ERR = []; REQS = []
 def check(name, cond, detail=''):
     RES.append((name, bool(cond))); print(('PASS ' if cond else 'FAIL ') + name + ('' if cond else f'  -> {str(detail)[:400]}'))
 def state(): return json.load(urllib.request.urlopen(API + '/__state'))
 def post(p, b): urllib.request.urlopen(urllib.request.Request(API + p, data=json.dumps(b).encode(), headers={'Content-Type': 'application/json'}, method='POST')).read()
-def rows_of(uid, kind=None): return [r for r in state()['rows'] if r['user_id'] == uid and (kind is None or r['kind'] == kind)]
-KEYS = json.loads(subprocess.run(['node', '-e', "console.log(JSON.stringify(require('web-push').generateVAPIDKeys()))"], cwd=WORKER, capture_output=True, text=True).stdout)
 BASE_CONFIG = json.loads(urllib.request.urlopen(SITE + 'config.js').read().decode().split('=', 1)[1].rstrip().rstrip(';'))
-def config(cloud=True):
-    c = dict(BASE_CONFIG); c['VAPID_PUBLIC_KEY'] = KEYS['publicKey']
-    if not cloud: c['SUPABASE_ANON_KEY'] = 'YOUR_SUPABASE_ANON_KEY'
-    return 'window.APP_CONFIG = ' + json.dumps(c) + ';'
+def config(): return 'window.APP_CONFIG = ' + json.dumps(BASE_CONFIG) + ';'
 GEM = {'mode': 'ok'}
 async def route_gemini(route):
     if GEM['mode'] == '429': return await route.fulfill(status=429, body='{}', headers={'Access-Control-Allow-Origin': '*'}, content_type='application/json')
@@ -27,22 +22,21 @@ async def route_gemini(route):
     out = json.dumps({'job_titles': ['Python Developer'], 'skills': ['Python'], 'locations': ['Hyderabad'], 'work_modes': [], 'experience': {'min_years': 0, 'max_years': 2}, 'salary': {'min': 400000, 'max': 700000}, 'employment_type': ['full_time'], 'company_types': [], 'industries': [], 'other_requirements': '', 'ambiguities': []}) if 'job-search request' in prompt else 'OK'
     await route.fulfill(status=200, body=json.dumps({'candidates': [{'content': {'parts': [{'text': out}]}, 'finishReason': 'STOP'}]}), headers={'Access-Control-Allow-Origin': '*'}, content_type='application/json')
 QUIET = ['favicon', 'incognito', '400 (Bad Request)', '404 (Not Found)', '429', 'push service', 'registration failed']
-async def page_for(b, cloud=True, width=1300, height=900, quiet_extra=(), **kw):
+async def page_for(b, width=1300, height=900, quiet_extra=(), **kw):
     ctx = await b.new_context(viewport={'width': width, 'height': height}, accept_downloads=True, **kw); page = await ctx.new_page()
     page.on('pageerror', lambda e: ERR.append('PAGEERROR ' + str(e)))
+    page.on('request', lambda r: REQS.append(r.url))
     page.on('console', lambda m: ERR.append('CONSOLE ' + m.text) if m.type == 'error' and not any(q in m.text.lower() for q in [x.lower() for x in QUIET + list(quiet_extra)]) else None)
     await page.route('https://generativelanguage.googleapis.com/**', route_gemini)
-    await page.route(SITE + 'config.js', lambda r: r.fulfill(body=config(cloud), content_type='application/javascript'))
-    await ctx.route('https://t.me/**', lambda r: r.fulfill(body='<html>telegram</html>', content_type='text/html'))
+    await page.route(SITE + 'config.js', lambda r: r.fulfill(body=config(), content_type='application/javascript'))
     return ctx, page
 ev = lambda p, js: p.evaluate(js)
 async def settle(p): await p.wait_for_function("typeof S!=='undefined' && S.mode!=='loading'", timeout=20000); await p.wait_for_timeout(300)
 async def nav(p, h, w=250): await p.evaluate(f"location.hash='{h}'"); await p.wait_for_timeout(w)
 async def toast(p): return await ev(p, "[...document.querySelectorAll('.toast')].map(t=>t.textContent).slice(-1)[0]||''")
 async def content(p): return await ev(p, "document.querySelector('.content').innerText")
-async def sign_in(p, email, pw, mode='signin'):
-    if await ev(p, 'S.ui.auth.mode') != mode: await p.click(f'[data-act=auth-mode][data-mode={mode}]')
-    await p.fill('#auth-email', email); await p.fill('#auth-password', pw); await p.click('form[data-form=auth] button[type=submit]'); await settle(p)
+async def lsj(p, key): return await ev(p, f"JSON.parse(localStorage.getItem('aca:{key}') || 'null')")
+async def ls_count(p, coll): return await ev(p, f"Object.keys(localStorage).filter(k => k.startsWith('aca:{coll}/')).length")
 async def search(p):
     await p.click('.content [data-act=find-jobs]'); await p.wait_for_function("!S.ui.searching", timeout=30000); await p.wait_for_timeout(500)
 RESUME = """Asha Verma
@@ -73,30 +67,9 @@ async def main():
         b = await pw.chromium.launch(channel=os.environ.get('BROWSER_CHANNEL', 'chrome'))
         ctx, p = await page_for(b)
         await p.goto(SITE); await settle(p)
-        # ---- sign-in page
-        check('Opens on the sign-in page when not signed in', await ev(p, 'S.mode') == 'auth' and await ev(p, "!!document.querySelector('.auth-card') && !document.querySelector('.rail')"))
-        check('A visitor who has never signed in here lands on “Create your account”, with the other choice one click away', await ev(p, 'S.ui.auth.mode') == 'signup' and 'Create your account' in await ev(p, "document.querySelector('.auth-title').innerText") and await ev(p, "!!document.querySelector('[data-act=auth-mode][data-mode=signin]')"))
-        await p.fill('#auth-password', 'secret123')
-        t0 = await ev(p, "document.querySelector('#auth-password').type"); await p.click('.pw-toggle'); t1 = await ev(p, "document.querySelector('#auth-password').type"); lab = await ev(p, "document.querySelector('.pw-toggle').innerText"); await p.click('.pw-toggle')
-        check('The password can be shown and hidden while typing', (t0, t1, lab) == ('password', 'text', 'Hide') and await ev(p, "document.querySelector('#auth-password').type") == 'password', (t0, t1, lab))
-        check('The sign-in page explains the workflow and offers no sample data', await ev(p, "document.querySelectorAll('.pipe-step').length") == 4 and not await ev(p, "!!document.querySelector('[data-act=demo-anon]')") and 'sample' not in (await ev(p, "document.body.innerText")).lower())
-        await p.set_viewport_size({'width': 1300, 'height': 420}); await p.evaluate("scrollTo(0,0)"); await p.wait_for_timeout(300)
-        on0 = await ev(p, "document.querySelectorAll('.pipe-step.on').length")
-        await p.mouse.wheel(0, 900); await p.wait_for_timeout(500)
-        on1 = await ev(p, "document.querySelectorAll('.pipe-step.on').length")
-        check('Scrolling the sign-in page walks through the steps', on0 < 4 and on1 > on0, (on0, on1))
-        await p.set_viewport_size({'width': 1300, 'height': 900})
-        await p.evaluate("scrollTo(0,0)")
-        await sign_in(p, 'nobody@example.com', 'whatever1'); await p.wait_for_timeout(300)
-        check('Wrong credentials show a clear error', 'wrong' in await ev(p, "document.querySelector('.auth-card .banner.bad')?.innerText||''"))
-        await p.click('[data-act=auth-mode][data-mode=signup]'); await p.fill('#auth-email', 'bad-email'); await p.fill('#auth-password', 'short'); await p.click('form[data-form=auth] button[type=submit]'); await p.wait_for_timeout(300)
-        check('Sign-up validates email and password length', 'valid email' in await ev(p, "document.querySelector('.auth-card .banner.bad')?.innerText||''"))
-        await sign_in(p, 'jay@example.com', 'secret123', 'signup')
-        uid = await ev(p, 'S.uid')
-        check('A new account starts empty, with one clear “upload your resume” card and no sample data', await ev(p, 'S.mode') == 'cloud' and await ev(p, 'Object.keys(S.jobs).length') == 0 and await ev(p, '!S.profile') and await ev(p, "!!document.querySelector('.hero-start #drop') && !document.querySelector('.setup')") and not rows_of(uid, 'jobs'))
-        await p.wait_for_timeout(700)
-        check('Notification settings start with your account email', next(r for r in rows_of(uid, 'notify'))['data']['email'] == 'jay@example.com')
-        check('Rail shows the signed-in account and a Sign out button', 'jay@example.com' in await ev(p, "document.querySelector('.rail-foot').innerText") and await ev(p, "!!document.querySelector('.rail-foot [data-act=signout]')"))
+        check('Opens straight into the site, saved in this browser, with no sign-in page', await ev(p, 'S.mode') == 'local' and await ev(p, "!document.querySelector('.auth-card') && !!document.querySelector('.rail')") and 'Saved in this browser only' in await ev(p, "document.querySelector('.rail-foot').innerText"))
+        check('A first visit starts empty, with one clear “upload your resume” card and no sample data', await ev(p, 'Object.keys(S.jobs).length') == 0 and await ev(p, '!S.profile') and await ev(p, "!!document.querySelector('.hero-start #drop') && !document.querySelector('.setup')") and await ls_count(p, 'jobs') == 0)
+        check('The page never contacts a database or sign-in server', not [r for r in REQS if '/rest/v1' in r or '/auth/v1' in r or 'supabase' in r], [r for r in REQS if 'supabase' in r][:3])
         check('Service worker registers', await ev(p, "navigator.serviceWorker.getRegistration().then(r=>!!r)"))
         man = json.load(urllib.request.urlopen(SITE + 'manifest.webmanifest'))
         check('Web app manifest and icons are valid (installable)', man['display'] == 'standalone' and all(urllib.request.urlopen(SITE + i['src']).status == 200 for i in man['icons']))
@@ -108,9 +81,9 @@ async def main():
         await p.fill('form[data-form=paste-resume] textarea', RESUME); await p.click('form[data-form=paste-resume] button[type=submit]')
         await p.wait_for_function("S.profile && S.prefs && S.meta && S.meta.search && !S.ui.searching && !document.querySelector('.flow')", timeout=40000); await p.wait_for_timeout(900)
         check('After one upload there is no review step: the profile is saved on its own', await ev(p, "!document.querySelector('[data-act=profile-apply]')") and await ev(p, "location.hash") in ('', '#dashboard'))
-        prof = next(r for r in rows_of(uid, 'profile'))['data']
-        check('Resume text becomes a profile saved to your cloud database', prof['name'] == 'Asha Verma' and 'Django' in prof['skills'] and prof['education'][0]['degree'].startswith('B.Tech') and len(rows_of(uid, 'resumes')) == 1, prof)
-        auto = next(r for r in rows_of(uid, 'prefs'))['data']
+        prof = await lsj(p, 'profile')
+        check('Resume text becomes a profile saved in this browser', prof['name'] == 'Asha Verma' and 'Django' in prof['skills'] and prof['education'][0]['degree'].startswith('B.Tech') and await ls_count(p, 'resumes') == 1, prof)
+        auto = await lsj(p, 'prefs')
         check('Job titles, city and experience range are chosen from the resume', 'Python Developer' in auto['titles'] and 'Full Stack Developer' in auto['titles'] and auto['locations'] == ['Hyderabad', 'Remote'] and auto['expMax'] == 2 and auto['engine'] == 'resume', auto)
         check('Jobs are searched automatically and shown on Home, with a summary of you and resume tips', await ev(p, "Object.keys(S.jobs).length") > 0 and await ev(p, "document.querySelectorAll('.job-card').length") >= 1 and await ev(p, "!!document.querySelector('.you') && /Asha Verma/.test(document.querySelector('.you').innerText)") and 'Make your resume stronger' in await content(p))
         check('The resume check page lists what to improve, with a score and downloads', (await nav(p, 'resumecheck', 400)) is None and await ev(p, "!!document.querySelector('.score.lg') && document.querySelectorAll('.tip').length") >= 1 and await ev(p, "!!document.querySelector('[data-act=dl-my-pdf]') && !!document.querySelector('[data-act=dl-my-docx]')"), (await content(p))[:300])
@@ -118,7 +91,7 @@ async def main():
         await ev(p, "S.profile.summary=''; save.profile()"); await nav(p, 'dashboard', 200); await nav(p, 'resumecheck', 400)
         check('A missing summary gets a draft written only from the profile facts', await ev(p, "!!document.querySelector('.draft')") and 'Asha' not in await ev(p, "document.querySelector('.draft').innerText") and 'Python' in await ev(p, "document.querySelector('.draft').innerText"))
         await p.click('[data-act=apply-summary]'); await p.wait_for_timeout(700)
-        check('“Use this summary” saves it to the profile in your cloud database', 'Python' in next(r for r in rows_of(uid, 'profile'))['data']['summary'] and await ev(p, "!document.querySelector('.draft')"))
+        check('“Use this summary” saves it to the profile', 'Python' in (await lsj(p, 'profile'))['summary'] and await ev(p, "!document.querySelector('.draft')"))
         # uploading a different resume while a profile exists still asks first
         await nav(p, 'resumes'); await p.set_input_files('#resume-file', files=[{'name': 'second.txt', 'mimeType': 'text/plain', 'buffer': (RESUME.replace('Asha Verma', 'Asha V Verma') + ' Also built a chat app.').encode()}])
         await p.wait_for_selector('[data-act=profile-apply]', timeout=15000)
@@ -128,7 +101,7 @@ async def main():
         await ev(p, "Object.keys(S.jobs).forEach(id => { delete S.jobs[id]; Store.put('jobs/' + id, null); }); S.meta.search = null; S.meta.remoteAt = {}; save.meta();"); await p.wait_for_timeout(900)
         await nav(p, 'preferences'); await p.fill('#prefs-text', 'Find entry-level Python Developer and Full Stack Developer jobs in Hyderabad, Bengaluru and Chennai or remote. 0-2 years, 4-8 LPA')
         await p.click('form[data-form=prefs-nl] button[type=submit]'); await p.wait_for_timeout(500); await p.click('[data-act=prefs-confirm]'); await p.wait_for_timeout(800)
-        prefs = next(r for r in rows_of(uid, 'prefs'))['data']
+        prefs = await lsj(p, 'prefs')
         check('Plain-language preferences are understood and saved', 'Python Developer' in prefs['titles'] and set(['Hyderabad', 'Bengaluru', 'Chennai', 'Remote']) <= set(prefs['locations']) and prefs['expMax'] == 2, prefs)
         # ---- live search
         await nav(p, 'jobs'); await search(p)
@@ -143,7 +116,7 @@ async def main():
         txt = await content(p)
         check('The search reports what it read, and which career page failed', '7 new' in txt and '1 career page could not be read' in txt and 'Posted today' in txt, txt[:400])
         await p.wait_for_timeout(1200)
-        check('Found jobs are saved to your cloud database', len(rows_of(uid, 'jobs')) == 7)
+        check('Found jobs are saved in this browser', await ls_count(p, 'jobs') == 7)
         await nav(p, 'dashboard')
         check('Dashboard: the start card is gone; totals and top matches are shown', not await ev(p, "!!document.querySelector('.hero-start')") and await ev(p, "document.querySelectorAll('.stat').length") == 4 and await ev(p, "document.querySelectorAll('.job-card').length") >= 3)
         check('Navigation is six plain sections', await ev(p, "[...document.querySelectorAll('.nav a')].map(a => a.querySelector('span').textContent).join('|')") == 'Home|Find jobs|Applications|My profile|Progress|Settings')
@@ -156,9 +129,9 @@ async def main():
         await nav(p, 'preferences', 300)
         check('Job titles that fit the resume can be added with one click', await ev(p, "[...document.querySelectorAll('[data-act=add-title]')].some(b => /Backend Developer/.test(b.textContent))"))
         await p.click('[data-act=add-title]'); await p.wait_for_timeout(700)
-        check('…and the choice is saved', len(next(r for r in rows_of(uid, 'prefs'))['data']['titles']) >= 5)
+        check('…and the choice is saved', len((await lsj(p, 'prefs'))['titles']) >= 5)
         await ev(p, "S.prefs.titles.pop(); save.prefs(); rescoreAll()"); await p.wait_for_timeout(500)  # put the saved search back as it was for the checks below
-        SECTION_OF = {'dashboard': 'Home', 'discover': 'Find jobs', 'jobs': 'Find jobs', 'tracker': 'Applications', 'approvals': 'Applications', 'interviews': 'Applications', 'offers': 'Applications', 'resumes': 'My profile', 'resumecheck': 'My profile', 'profile': 'My profile', 'preferences': 'My profile', 'analytics': 'Progress', 'shortlisting': 'Progress', 'rejections': 'Progress', 'config': 'Settings', 'alerts': 'Settings', 'activity': 'Settings'}
+        SECTION_OF = {'dashboard': 'Home', 'discover': 'Find jobs', 'jobs': 'Find jobs', 'tracker': 'Applications', 'approvals': 'Applications', 'interviews': 'Applications', 'offers': 'Applications', 'resumes': 'My profile', 'resumecheck': 'My profile', 'profile': 'My profile', 'preferences': 'My profile', 'analytics': 'Progress', 'shortlisting': 'Progress', 'rejections': 'Progress', 'config': 'Settings', 'activity': 'Settings'}
         bad = []
         for h, sec in SECTION_OF.items():
             await nav(p, h, 150)
@@ -178,15 +151,15 @@ async def main():
         await nav(p, 'analytics', 300)
         check('Progress says its numbers fill in once you apply, instead of showing 0%', 'These numbers fill in as you apply' in await content(p) and await ev(p, "[...document.querySelectorAll('.grid.g4 .card b')].map(b => b.innerText).join('')") == '————')
         await nav(p, 'help', 300)
-        check('Help maps the six sections and answers how to delete your data or account', 'Where to find things' in await content(p) and 'How do I delete my data or my account?' in await content(p))
+        check('Help maps the six sections and explains deleting your data and moving to another device', 'Where to find things' in await content(p) and 'How do I delete my data?' in await content(p) and 'another device' in await content(p))
         await p.reload(); await settle(p)
-        check('Session and data survive a reload', await ev(p, 'S.mode') == 'cloud' and await ev(p, 'Object.keys(S.jobs).length') == 7)
+        check('Data survives a reload', await ev(p, 'S.mode') == 'local' and await ev(p, 'Object.keys(S.jobs).length') == 7)
         await nav(p, 'jobs'); await search(p)
         check('Searching again adds nothing twice', await ev(p, 'Object.keys(S.jobs).length') == 7 and 'No new matches' in await toast(p), await toast(p))
         # ---- closed roles
         jid = await ev(p, "Object.values(S.jobs).find(j=>j.externalId==='5551').id")
         post('/__gone', {'ids': [5551]}); await p.reload(); await settle(p); await nav(p, 'jobs'); await search(p)
-        check('A role the employer took down is flagged closed', await ev(p, f"S.jobs['{jid}'].closed") is True and next(r for r in rows_of(uid, 'jobs') if r['id'] == jid)['data'].get('closed') is True)
+        check('A role the employer took down is flagged closed', await ev(p, f"S.jobs['{jid}'].closed") is True and (await lsj(p, 'jobs/' + jid)).get('closed') is True)
         await nav(p, 'job-' + jid, 400)
         check('A closed role says so and cannot be prepared', 'This role has closed' in await content(p) and await ev(p, "document.querySelector('[data-act=run-workflow]').disabled"))
         await nav(p, 'jobs'); n_open = await ev(p, "document.querySelectorAll('.job-card').length")
@@ -200,7 +173,7 @@ async def main():
         await p.fill('#bd-in', 'https://boards.greenhouse.io/acme'); await p.click('form[data-form=board-add] button[type=submit]'); await p.wait_for_timeout(500)
         check('…and refuses duplicates', 'already on your list' in await toast(p), await toast(p))
         await p.click('.board-x[data-token=missing-board]'); await p.wait_for_timeout(700)
-        nrow = next(r for r in rows_of(uid, 'notify'))['data']
+        nrow = await lsj(p, 'notify')
         check('Removing a company is saved', await ev(p, "document.querySelectorAll('.board').length") == n_boards - 1 and 'greenhouse:missing-board' in nrow['boardsOff'], nrow.get('boardsOff'))
         # ---- prepare, approve, apply
         await nav(p, 'job-' + jid, 300)
@@ -221,7 +194,7 @@ async def main():
         await p.click('form[data-form=submit-result] button[type=submit]'); await p.wait_for_timeout(300)
         check('An application is not marked applied without a confirmation', await ev(p, f"S.jobs['{jid}'].stage") != 'Applied')
         await p.fill('#sr-ref', 'GH-7781'); await p.click('form[data-form=submit-result] button[type=submit]'); await p.wait_for_timeout(900)
-        check('With a reference number it becomes Applied, saved to the cloud', next(r for r in rows_of(uid, 'jobs') if r['id'] == jid)['data']['stage'] == 'Applied')
+        check('With a reference number it becomes Applied, and that is saved', (await lsj(p, 'jobs/' + jid))['stage'] == 'Applied')
         vid = await ev(p, f"S.jobs['{jid}'].app.versionId"); await nav(p, 'job-' + jid); await ev(p, f"S.ui.tab['{jid}']='resume'; render()")
         async with p.expect_download() as d: await p.click(f'button[data-act=dl-pdf][data-id="{vid}"]')
         dl = await d.value
@@ -229,53 +202,23 @@ async def main():
         dl2 = await d2.value
         check('Tailored resume downloads as PDF and DOCX', dl.suggested_filename.endswith('.pdf') and dl2.suggested_filename.endswith('.docx'), (dl.suggested_filename, dl2.suggested_filename))
         await p.click('.seg [data-theme=dark]'); await p.wait_for_timeout(800)
-        check('Theme choice is saved to your account', next(r for r in rows_of(uid, 'settings'))['data'].get('theme') == 'dark')
-        # ---- second device
-        ctx2, p2 = await page_for(b); await p2.goto(SITE); await settle(p2); await sign_in(p2, 'jay@example.com', 'secret123')
-        check('Second device signs in and sees the same data', await ev(p2, 'S.mode') == 'cloud' and await ev(p2, f"S.jobs['{jid}'].stage") == 'Applied' and await ev(p2, "document.documentElement.getAttribute('data-app-theme')") == 'dark')
-        other = await ev(p2, "Object.values(S.jobs).find(j=>j.stage==='Analyzed').id")
-        await nav(p2, 'job-' + other); await p2.click('button[data-act=stage][data-to=Archived]'); await p2.wait_for_timeout(800)
-        n = await ev(p, "Store.sync()"); await p.wait_for_timeout(300)
-        check('Changes on one device appear on the other after sync', n >= 1 and await ev(p, f"S.jobs['{other}'].stage") == 'Archived', n)
+        check('Theme choice is saved', (await lsj(p, 'settings')).get('theme') == 'dark')
+        # ---- another device: download a backup here, restore it in a fresh browser
+        await nav(p, 'config', 300)
+        async with p.expect_download() as dx: await p.click('[data-act=export]')
+        backup = await (await dx.value).path()
+        ctx2, p2 = await page_for(b); await p2.goto(SITE); await settle(p2); await nav(p2, 'config', 300)
+        await p2.set_input_files('#backup-file', backup); await p2.wait_for_selector('[data-act=dlg-yes]'); await p2.click('[data-act=dlg-yes]'); await p2.wait_for_timeout(1200)
+        check('A backup restores everything in another browser', await ev(p2, f"S.jobs['{jid}'] && S.jobs['{jid}'].stage") == 'Applied' and await ev(p2, 'Object.keys(S.jobs).length') == 7 and await ev(p2, 'S.profile.name') == 'Asha Verma' and await ls_count(p2, 'jobs') == 7 and 'greenhouse:missing-board' in (await lsj(p2, 'notify'))['boardsOff'])
+        await p2.reload(); await settle(p2)
+        check('…and it is still there after a reload', await ev(p2, 'Object.keys(S.jobs).length') == 7 and await ev(p2, "document.documentElement.getAttribute('data-app-theme')") == 'dark')
+        await nav(p2, 'config', 300); await p2.set_input_files('#backup-file', files=[{'name': 'x.json', 'mimeType': 'application/json', 'buffer': b'{"hello": 1}'}]); await p2.wait_for_timeout(400)
+        check('A file that is not a backup is refused and changes nothing', 'not a backup' in await toast(p2) and await ev(p2, 'Object.keys(S.jobs).length') == 7, await toast(p2))
         await ctx2.close()
-        # ---- notifications and the scheduled server job
-        await nav(p, 'alerts', 400)
-        check('Notifications page shows the server is waiting for its first run', 'Waiting for first run' in await content(p))
-        await p.check('input[name=emailOn]'); await p.check('input[name=telegramOn]'); await p.fill('#nt-min', '50')
-        await p.click('#notify-form button[type=submit]'); await p.wait_for_timeout(700)
-        nrow = next(r for r in rows_of(uid, 'notify'))['data']
-        check('Notification settings save without losing your company list', nrow['emailOn'] and nrow['telegramOn'] and nrow['minScore'] == 50 and nrow['feeds']['remoteok'] is True and 'greenhouse:missing-board' in nrow['boardsOff'], nrow)
-        async with ctx.expect_page() as popup:
-            await p.click('[data-act=tg-connect]')
-        pop = await popup.value; tg_url = pop.url; await pop.close(); await p.wait_for_timeout(600)
-        code = next(r for r in rows_of(uid, 'notify'))['data']['telegramCode']
-        check('Connect Telegram opens the bot with a one-time code', code and tg_url.startswith('https://t.me/TestCareerBot?start=' + code), tg_url)
-        await ctx.grant_permissions(['notifications'], origin=SITE.rstrip('/'))
-        await p.click('[data-act=push-enable]'); await p.wait_for_timeout(1500)
-        t = await toast(p)
-        check('Enabling push either subscribes or explains why not (no crash)', ('on for this device' in t) or ('push' in t.lower() or 'registration' in t.lower() or 'service' in t.lower()), t)
-        await p.click('[data-act=notify-test]'); await p.wait_for_timeout(600)
-        post('/__tg', {'text': '/start ' + code, 'chat': 4242, 'user': 'jay'})
-        env = {**os.environ, 'SUPABASE_URL': API, 'SUPABASE_SERVICE_ROLE_KEY': 'service-role-test-key', 'APP_URL': SITE, 'TELEGRAM_BOT_TOKEN': 'TGTOKEN', 'TELEGRAM_API': API + '/mock/telegram', 'RESEND_API_KEY': 'RESENDKEY', 'RESEND_API': API + '/mock/resend', 'ADZUNA_APP_ID': 'id', 'ADZUNA_APP_KEY': 'k', 'ADZUNA_API': API + '/mock/adzuna', 'REMOTIVE_API': API + '/mock/remotive', 'REMOTEOK_API': API + '/mock/remoteok', 'GREENHOUSE_API': API + '/mock/greenhouse', 'LEVER_API': API + '/mock/lever', 'ASHBY_API': API + '/mock/ashby', 'SMARTRECRUITERS_API': API + '/mock/smartrecruiters', 'BOARD_DIRECTORY_JSON': json.dumps(BASE_CONFIG['BOARDS']), 'VAPID_PUBLIC_KEY': KEYS['publicKey'], 'VAPID_PRIVATE_KEY': KEYS['privateKey'], 'NODE_TLS_REJECT_UNAUTHORIZED': '0', 'NODE_NO_WARNINGS': '1'}
-        wr = subprocess.run(['node', 'run.mjs'], cwd=WORKER, env=env, capture_output=True, text=True)
-        print('   worker:', (wr.stdout.strip().splitlines() or [''])[-2][:170])
-        await nav(p, 'alerts', 300); await p.click('[data-act=sync-now]'); await p.wait_for_timeout(900)
-        await ev(p, "document.querySelectorAll('.content details').forEach(d => d.open = true)"); txt = await content(p)
-        check('After the server runs, the site shows it Running with channel and feed status', 'Running' in txt and 'Connected' in txt and 'Adzuna' in txt and 'SmartRecruiters' in txt, txt[:300])
-        new = await ev(p, "Object.values(S.jobs).filter(j=>j.discoveredBy==='server').map(j=>[j.id,j.source,j.fresh,j.match.score])")
-        check('The server adds what the browser cannot reach (Adzuna) and repeats nothing', len(new) == 1 and new[0][1] == 'adzuna' and new[0][2] and await ev(p, 'Object.keys(S.jobs).length') == 8, new)
-        check('Server alerts appear in the bell', await ev(p, "bellItems().filter(n=>n.src==='server').length") >= 2 and await ev(p, "!!document.querySelector('.dot')"))
-        check('Telegram message and test email were sent', any(m.get('chat_id') == '4242' for m in state()['telegram']) and any('Test alert' in e.get('subject', '') for e in state()['emails']))
-        aj = new[0][0]; await nav(p, 'job-' + aj, 900)
-        check('Adzuna jobs explain that they are short snippets', 'short description' in await content(p))
-        await p.wait_for_timeout(600)
-        check('Opening a new job clears its New flag in the cloud', not next(r for r in rows_of(uid, 'jobs') if r['id'] == aj)['data'].get('fresh'))
-        await p.click('[data-act=notifs]'); await p.click('[data-act=notifs-read]'); await p.wait_for_timeout(800)
-        check('Mark all read also marks server alerts read in the cloud', all(r['data'].get('read') for r in rows_of(uid, 'alerts')))
+        await nav(p, 'alerts', 300)
+        check('The old Notifications address opens Settings', await ev(p, "document.querySelector('h1').textContent") == 'Settings')
         await nav(p, 'discover'); await ev(p, "document.querySelectorAll('.content details').forEach(d => d.open = true)"); dt = await content(p)
-        check('Companies & import lists every source with its live status', 'Where jobs come from' in dt and 'Connected' in dt and 'Scheduled search' in dt and 'running' in dt)
-        gap = await ev(p, "(() => { const d = [...document.querySelectorAll('details.card.more')].find(x => /Where jobs come from/.test(x.innerText)); const t = d.querySelector('.tbl-wrap').getBoundingClientRect(); const q = [...d.querySelectorAll('p')].find(x => /Scheduled search/.test(x.innerText)).getBoundingClientRect(); return Math.round(q.top - t.bottom); })()")
-        check('“Where jobs come from” keeps a gap between its table and the scheduled-search note', gap >= 8, gap)
+        check('Companies & import lists every source with its status, and no server-only source', 'Where jobs come from' in dt and 'Connected' in dt and 'Scheduled search' not in dt and 'Adzuna' not in dt, dt[-600:])
         # ---- motion
         await p.set_viewport_size({'width': 1300, 'height': 520}); await nav(p, 'dashboard'); await nav(p, 'jobs', 500)
         mv = await ev(p, "({hidden:document.querySelectorAll('.rv:not(.rv-in)').length, still:document.getElementById('app').classList.contains('still')})")
@@ -285,14 +228,15 @@ async def main():
         await ev(p, "render()"); await p.wait_for_timeout(200)
         check('Redrawing the same page does not replay animations or hide anything', await ev(p, "document.getElementById('app').classList.contains('still') && document.querySelectorAll('.rv').length === 0"))
         await p.set_viewport_size({'width': 1300, 'height': 900})
-        ctxr, pr = await page_for(b, reduced_motion='reduce'); await pr.goto(SITE); await settle(pr); await sign_in(pr, 'jay@example.com', 'secret123'); await nav(pr, 'jobs', 400)
+        ctxr, pr = await page_for(b, reduced_motion='reduce'); await pr.goto(SITE); await settle(pr); await nav(pr, 'config', 300); await pr.set_input_files('#backup-file', backup); await pr.wait_for_selector('[data-act=dlg-yes]'); await pr.click('[data-act=dlg-yes]'); await pr.wait_for_timeout(1000); await nav(pr, 'jobs', 400)
         check('With “reduce motion” on, nothing is hidden or animated in', await ev(pr, "document.querySelectorAll('.rv').length") == 0 and await ev(pr, "document.querySelectorAll('.job-card').length") >= 5)
         await ctxr.close()
         # ---- phone layout
+        # a phone is its own browser, so give it the same data the way a person would: restore the backup
         ctxm, pm = await page_for(b, width=375, height=812); await pm.goto(SITE); await settle(pm)
-        wide = [('sign-in', await ev(pm, "document.documentElement.scrollWidth - innerWidth"))]
-        await sign_in(pm, 'jay@example.com', 'secret123')
-        for h in ['dashboard', 'discover', 'jobs', 'job-' + jid, 'approvals', 'tracker', 'alerts', 'config', 'profile']:
+        wide = [('first visit', await ev(pm, "document.documentElement.scrollWidth - innerWidth"))]
+        await nav(pm, 'config', 300); await pm.set_input_files('#backup-file', backup); await pm.wait_for_selector('[data-act=dlg-yes]'); await pm.click('[data-act=dlg-yes]'); await pm.wait_for_timeout(1200)
+        for h in ['dashboard', 'discover', 'jobs', 'job-' + jid, 'approvals', 'tracker', 'config', 'profile']:
             await nav(pm, h, 300); wide.append((h, await ev(pm, "Math.max(document.documentElement.scrollWidth - innerWidth, document.getElementById('main').scrollWidth - document.getElementById('main').clientWidth)")))
         check('Phone width (375px): no page scrolls sideways', all(w <= 1 for _, w in wide), wide)
         check('Phone: Help and Ask AI shrink to icons so the header does not crowd', await ev(pm, "getComputedStyle(document.querySelector('.top .icon-btn.labeled span')).display") == 'none')
@@ -311,160 +255,16 @@ async def main():
         GEM['mode'] = 'ok'; await p.click('[data-act=prefs-discard]')
         check('Configuration no longer offers sample data', 'sample' not in (await ev(p, "(location.hash='config', render(), document.querySelector('.content').innerText)")).lower())
         await nav(p, 'config', 300)
-        old_subs = await ev(p, 'JSON.stringify(S.notify.pushSubs || [])'); await ev(p, "S.notify.pushSubs = [{ endpoint: 'https://push.example/x', keys: { p256dh: 'P256-SECRET', auth: 'AUTH-SECRET' }, label: 'Test device', at: nowISO() }]")
         async with p.expect_download() as dx: await p.click('[data-act=export]')
         dlx = await dx.value; raw = open(await dlx.path(), encoding='utf-8').read(); ex = json.loads(raw)
-        check('The data export holds everything stored for you (alert settings, chat, alerts, notifications), and leaves the AI key and device keys out', all(k in ex for k in ('alertSettings', 'chat', 'notifications', 'serverAlerts', 'jobs', 'originalResumes', 'profile')) and ex['account'] == 'jay@example.com' and 'AIza-test' not in raw and 'P256-SECRET' not in raw and 'AUTH-SECRET' not in raw and any(d.get('label') == 'Test device' for d in (ex['alertSettings'] or {}).get('pushSubs', [])), list(ex.keys()))
-        await ev(p, f'S.notify.pushSubs = {old_subs}')
-        # ---- account
-        await nav(p, 'config'); await p.fill('#cfg-pw', 'newsecret456'); await p.click('form[data-form=change-password] button[type=submit]'); await p.wait_for_timeout(500)
-        check('Change password works', 'changed' in (await toast(p)).lower())
-        await p.click('.rail-foot [data-act=signout]'); await p.wait_for_timeout(800)
-        check('Sign out returns to the sign-in page and clears data from the page', await ev(p, 'S.mode') == 'auth' and await ev(p, 'Object.keys(S.jobs).length') == 0 and await ev(p, 'S.ui.auth.mode') == 'signin')
-        await p.reload(); await settle(p)
-        check('A browser that has signed in before opens on “Sign in”, not “Create your account”', await ev(p, 'S.mode') == 'auth' and await ev(p, 'S.ui.auth.mode') == 'signin' and 'Sign in' in await ev(p, "document.querySelector('.auth-title').innerText"))
-        await sign_in(p, 'jay@example.com', 'newsecret456')
-        check('Sign in with the new password restores everything', await ev(p, 'S.mode') == 'cloud' and await ev(p, 'Object.keys(S.jobs).length') == 8)
-        await p.click('.rail-foot [data-act=signout]'); await p.wait_for_timeout(500)
-        await p.click('[data-act=auth-mode][data-mode=reset]'); await p.fill('#auth-email', 'jay@example.com'); await p.click('form[data-form=auth] button[type=submit]'); await p.wait_for_timeout(400)
-        check('Forgot-password sends a reset email', 'reset link' in await ev(p, "document.querySelector('.auth-card').innerText"))
-        await p.click('[data-act=auth-mode][data-mode=signin]'); await sign_in(p, 'jay@example.com', 'newsecret456')
-        await nav(p, 'config'); await p.click('[data-act=delete-all]'); await p.wait_for_selector('#dlg-input')
-        check('Delete my data cannot be confirmed until DELETE is typed', await ev(p, "document.querySelector('[data-act=dlg-yes]').disabled"))
-        await p.fill('#dlg-input', 'DELETE'); await p.click('[data-act=dlg-yes]'); await p.wait_for_timeout(1200)
-        left = [r['kind'] for r in rows_of(uid)]
-        check('Delete all erases your cloud rows and returns to the start card', left == [] and await ev(p, "!!document.querySelector('.hero-start')"), left)
-        await p.click('.rail-foot [data-act=signout]'); await p.wait_for_timeout(500)
-        # ---- sample data left by the earlier version is removed on sign-in
-        await p.click('[data-act=auth-mode][data-mode=signup]'); await sign_in(p, 'old@example.com', 'secret123', 'signup'); uid2 = await ev(p, 'S.uid')
-        await p.click('.rail-foot [data-act=signout]'); await p.wait_for_timeout(500)
-        mk = lambda kind, id, data: {'user_id': uid2, 'kind': kind, 'id': id, 'data': data}
-        hist = [{'from': None, 'to': 'Discovered', 't': '2026-11-01T00:00:00.000Z', 'by': 'You'}, {'from': 'Discovered', 'to': 'Analyzed', 't': '2026-11-01T00:00:00.000Z', 'by': 'You'}]
-        post('/__rows', [mk('profile', 'main', {'name': 'Sample Candidate', 'skills': ['Python'], 'demo': True}), mk('prefs', 'main', {'titles': ['Python Developer'], 'locations': ['Hyderabad'], 'demo': True}), mk('meta', 'main', {'onboarded': True, 'keptDemo': True}),
-            mk('jobs', 'jdemo1', {'id': 'jdemo1', 'title': 'Junior Python Developer', 'company': 'Kitebyte Labs', 'source': 'linkedin', 'demo': True, 'stage': 'Analyzed', 'history': hist, 'app': {}, 'match': {'score': 80}, 'discoveredAt': '2026-11-01T00:00:00.000Z'}),
-            mk('jobs', 'jreal1', {'id': 'jreal1', 'title': 'Backend Developer', 'company': 'A Real Company', 'source': 'manual', 'stage': 'Analyzed', 'history': hist, 'app': {}, 'match': {'score': 70}, 'requiredSkills': [], 'preferredSkills': [], 'discoveredAt': '2026-11-02T00:00:00.000Z'}),
-            mk('versions', 'vdemo1', {'id': 'vdemo1', 'jobId': 'jdemo1', 'demo': True, 'version': 1, 'createdAt': '2026-11-01T00:00:00.000Z', 'content': {}}), mk('resumes', 'rdemo1', {'id': 'rdemo1', 'filename': 'Sample_Candidate_Resume.pdf', 'demo': True, 'kind': 'pdf', 'uploadedAt': '2026-11-01T00:00:00.000Z', 'text': 'x'})])
-        await sign_in(p, 'old@example.com', 'secret123'); await p.wait_for_timeout(1200)
-        left = sorted((r['kind'], r['id']) for r in rows_of(uid2) if r['kind'] in ('profile', 'prefs', 'jobs', 'versions', 'resumes'))
-        check('Sample records saved by the earlier version are deleted; your own job stays', left == [('jobs', 'jreal1')] and await ev(p, 'Object.keys(S.jobs)') == ['jreal1'] and await ev(p, '!S.profile'), left)
+        check('The data export holds everything stored for you, and leaves the AI key out', all(k in ex for k in ('sourceSettings', 'chat', 'notifications', 'jobs', 'originalResumes', 'profile', 'preferences')) and 'AIza-test' not in raw, list(ex.keys()))
+        # ---- delete my data
+        await nav(p, 'config', 300)
+        check('Settings says the data stays in this browser and offers backup, restore and delete', 'Stored in this browser only' in await content(p) and await ev(p, "!!document.querySelector('[data-act=export]') && !!document.querySelector('#backup-file') && !!document.querySelector('[data-act=delete-all]') && !document.querySelector('.danger-zone')"))
+        await p.click('[data-act=delete-all]'); await p.fill('#dlg-input', 'DELETE'); await p.click('[data-act=dlg-yes]'); await p.wait_for_timeout(800)
+        left = await ev(p, "Object.keys(localStorage).filter(k => k.startsWith('aca:') && k !== 'aca:theme')")
+        check('Delete my data clears this browser, keeping only the light/dark choice', await ev(p, 'Object.keys(S.jobs).length') == 0 and await ev(p, '!S.profile') and not [k for k in left if not k.startswith('aca:logs') and not k.startswith('aca:notifs')], left)
         await ctx.close()
-        # ---- delete account
-        NEG = ['403 (forbidden)', '409 (conflict)', '500 (internal server error)', 'net::err_']   # errors these scenarios provoke on purpose; every other page keeps the strict list
-        ctxd, pd = await page_for(b, quiet_extra=NEG); await pd.goto(SITE); await settle(pd)
-        await sign_in(pd, 'gone@example.com', 'secret123', 'signup'); uidg = await ev(pd, 'S.uid')
-        await ev(pd, "document.querySelector('.hero-start details').open = true"); await pd.fill('form[data-form=paste-resume] textarea', RESUME); await pd.click('form[data-form=paste-resume] button[type=submit]')
-        await pd.wait_for_function("S.profile && S.prefs && S.meta && S.meta.search && !S.ui.searching && !document.querySelector('.flow')", timeout=40000); await pd.wait_for_timeout(900)
-        before = len(rows_of(uidg)); await nav(pd, 'config', 400)
-        check('Settings ends with a separate, red-edged “Delete account” card', await ev(pd, "(() => { const c = [...document.querySelectorAll('.content > .card')]; const z = c[c.length - 1]; return z.classList.contains('danger-zone') && /Delete account/.test(z.innerText) && !!z.querySelector('[data-act=delete-account]'); })()"))
-        check('“Your data” offers a download and a delete that keeps the account, and the AI key box starts folded away', await ev(pd, "!!document.querySelector('[data-act=export]') && !!document.querySelector('[data-act=delete-all]') && !document.getElementById('ai-card').open") and 'keeps your account' in await content(pd))
-        await pd.click('[data-act=delete-account]'); await pd.wait_for_selector('#del-confirm')
-        dlg = await ev(pd, "document.querySelector('.modal').innerText")
-        check('The dialog names the account, says it cannot be undone, offers a download, and keeps the delete button off', 'gone@example.com' in dlg and 'cannot be undone' in dlg and 'Backups and system logs' in dlg and await ev(pd, "!!document.querySelector('.modal [data-act=export]')") and await ev(pd, "document.getElementById('del-go').disabled") and await ev(pd, "document.querySelector('.modal').getAttribute('aria-labelledby')") == 'modal-title', dlg[:300])
-        await pd.fill('#del-confirm', 'delet')
-        check('…and half the word does not switch it on', await ev(pd, "document.getElementById('del-go').disabled"))
-        await pd.click('[data-act=dlg-no]'); await pd.wait_for_timeout(300)
-        check('Keep my account closes the dialog and deletes nothing', await ev(pd, "!document.querySelector('.modal')") and len(rows_of(uidg)) == before and await ev(pd, 'S.mode') == 'cloud')
-        post('/__rpc', {'missing': True})
-        await pd.click('[data-act=delete-account]'); await pd.fill('#del-confirm', 'delete'); await pd.click('#del-go'); await pd.wait_for_function("!document.getElementById('del-err').hidden", timeout=15000)
-        err = await ev(pd, "document.getElementById('del-err').innerText")
-        check('A database without the delete function refuses safely: the dialog says so, nothing is deleted, and saving still works', 'not switched on' in err and len(rows_of(uidg)) == before and await ev(pd, 'S.mode') == 'cloud' and await ev(pd, 'Store.frozen') is False and any(u['email'] == 'gone@example.com' for u in state()['users']), err)
-        post('/__rpc', {'expired': True}); await ev(pd, "document.getElementById('del-err').hidden = true"); await pd.click('#del-go'); await pd.wait_for_function("!document.getElementById('del-err').hidden", timeout=15000)
-        err1 = await ev(pd, "document.getElementById('del-err').innerText")
-        post('/__rpc', {'denied': True}); await ev(pd, "document.getElementById('del-err').hidden = true"); await pd.click('#del-go'); await pd.wait_for_function("!document.getElementById('del-err').hidden", timeout=15000)
-        err2 = await ev(pd, "document.getElementById('del-err').innerText")
-        check('An expired sign-in and a refused permission each get their own plain message, and delete nothing', 'sign-in has expired' in err1 and 'not allowed to delete itself' in err2 and len(rows_of(uidg)) == before, (err1, err2))
-        post('/__rpc', {})
-        await ev(pd, "localStorage.setItem('sb-otherapp-auth-token', 'keep-me'); localStorage.setItem('aca:theme', 'dark'); localStorage.setItem('aca:junk', '1')")
-        await pd.fill('#del-confirm', ' Delete '); await pd.click('#del-go')
-        await pd.wait_for_function("S.mode === 'auth' && /deleted/.test(document.querySelector('.auth-card')?.innerText || '')", timeout=15000); await pd.wait_for_timeout(300)
-        stt = state()
-        check('Deleting the account removes the login and every row from the database', not any(u['email'] == 'gone@example.com' for u in stt['users']) and rows_of(uidg) == [], [u['email'] for u in stt['users']])
-        ls = await ev(pd, 'Object.keys(localStorage)')
-        check('…and clears this device: no saved sign-in or app data (only the light/dark choice stays, and another app\'s sign-in is left alone)', not [k for k in ls if (k.startswith('sb-') and k != 'sb-otherapp-auth-token') or (k.startswith('aca:') and k != 'aca:theme')] and 'sb-otherapp-auth-token' in ls and 'aca:theme' in ls and 'aca:junk' not in ls, ls)
-        atxt = await ev(pd, "document.querySelector('.auth-card').innerText")
-        check('…then the sign-up page confirms it, with no data left on the page', 'have been deleted' in atxt and 'Create your account' in atxt and await ev(pd, "!document.querySelector('.rail')") and await ev(pd, 'Object.keys(S.jobs).length') == 0 and await ev(pd, '!S.profile'), atxt[:200])
-        await sign_in(pd, 'gone@example.com', 'secret123')
-        check('The deleted account can no longer sign in', 'wrong' in await ev(pd, "document.querySelector('.auth-card .banner.bad')?.innerText||''"))
-        await sign_in(pd, 'gone@example.com', 'secret123', 'signup')
-        check('The same email can sign up again, and starts empty', await ev(pd, 'S.mode') == 'cloud' and await ev(pd, 'Object.keys(S.jobs).length') == 0 and await ev(pd, '!S.profile') and await ev(pd, 'S.uid') != uidg)
-        await ctxd.close()
-        # ---- the reply to the delete call never arrives, although the account WAS deleted: the page finds out (Enter submits; a push service that never answers cannot hang the clean-up)
-        ctxl, pl = await page_for(b, quiet_extra=NEG); await pl.goto(SITE); await settle(pl)
-        await sign_in(pl, 'lost@example.com', 'secret123', 'signup'); uidl = await ev(pl, 'S.uid'); await nav(pl, 'config', 300)
-        await ev(pl, "Push.current = () => new Promise(() => {})")
-        post('/__rpc', {'lose': True})
-        await pl.click('[data-act=delete-account]'); await pl.fill('#del-confirm', 'delete'); await pl.press('#del-confirm', 'Enter')
-        await pl.wait_for_function("S.mode === 'auth' && /deleted/.test(document.querySelector('.auth-card')?.innerText || '')", timeout=60000)
-        check('If the reply is lost but the account was deleted, the page works that out and finishes the job, even if the push service never answers', not any(u['email'] == 'lost@example.com' for u in state()['users']) and rows_of(uidl) == [] and await ev(pl, 'Store.frozen') is False and await ev(pl, "!document.querySelector('.overlay-busy') && !document.querySelector('.modal')"), [u['email'] for u in state()['users']])
-        post('/__rpc', {}); await ctxl.close()
-        # ---- a server error: nothing is deleted; Escape cannot hide the failure; an edit made during the call is kept and sent afterwards
-        ctxe, pe = await page_for(b, quiet_extra=NEG); await pe.goto(SITE); await settle(pe)
-        await sign_in(pe, 'flaky@example.com', 'secret123', 'signup'); uide = await ev(pe, 'S.uid'); await nav(pe, 'config', 300)
-        post('/__rpc', {'fail': True, 'delay': 1500})
-        await pe.click('[data-act=delete-account]'); await pe.fill('#del-confirm', 'delete'); await pe.click('#del-go')
-        await pe.wait_for_function('Store.frozen', timeout=10000)
-        await pe.keyboard.press('Escape'); await pe.wait_for_timeout(150)
-        kept = await ev(pe, "!!document.querySelector('.modal')")
-        await ev(pe, "S.settings.theme = 'dark'; save.settings()")
-        await pe.wait_for_function("!document.getElementById('del-err').hidden", timeout=40000)
-        err = await ev(pe, "document.getElementById('del-err').innerText"); await pe.wait_for_timeout(1200)
-        check('While the deletion runs Escape cannot close the dialog, so a failure is always seen', kept and 'still there' in err, (kept, err))
-        check('After a server error nothing is deleted, and an edit made during the call is sent afterwards, not lost', any(u['email'] == 'flaky@example.com' for u in state()['users']) and await ev(pe, 'S.mode') == 'cloud' and await ev(pe, 'Store.frozen') is False and next(r for r in rows_of(uide, 'settings'))['data'].get('theme') == 'dark')
-        post('/__rpc', {}); await ctxe.close()
-        # ---- the server cannot say whether the account exists: the page does not claim it was deleted, and signs nobody out
-        ctxs, ps = await page_for(b, quiet_extra=NEG); await ps.goto(SITE); await settle(ps)
-        await sign_in(ps, 'unsure@example.com', 'secret123', 'signup'); await nav(ps, 'config', 300)
-        post('/__rpc', {'fail': True, 'userErr': 'session_not_found'})
-        await ps.click('[data-act=delete-account]'); await ps.fill('#del-confirm', 'delete'); await ps.click('#del-go'); await ps.wait_for_function("!document.getElementById('del-err').hidden", timeout=40000)
-        err = await ev(ps, "document.getElementById('del-err').innerText")
-        check('If the server cannot say whether the account exists, the page says it could not confirm, and does not claim a deletion or sign anyone out', 'could not confirm' in err and 'have been deleted' not in await ev(ps, 'document.body.innerText') and await ev(ps, 'S.mode') == 'cloud' and any(u['email'] == 'unsure@example.com' for u in state()['users']), err)
-        post('/__rpc', {}); await ctxs.close()
-        # ---- the sign-in is shared by every tab of a browser: the dialog must never delete a different account
-        ctx1, p1 = await page_for(b); await p1.goto(SITE); await settle(p1)
-        await sign_in(p1, 'first@example.com', 'secret123', 'signup')
-        ctx2, p2 = await page_for(b); await p2.goto(SITE); await settle(p2)
-        await sign_in(p2, 'second@example.com', 'secret123', 'signup')
-        tok = await ev(p2, "(() => { const k = Object.keys(localStorage).find(k => /^sb-.+-auth-token$/.test(k)); return [k, localStorage.getItem(k)]; })()")
-        await nav(p1, 'config', 300); await p1.click('[data-act=delete-account]'); await p1.wait_for_selector('#del-confirm')
-        await ev(p1, f"localStorage.setItem({json.dumps(tok[0])}, {json.dumps(tok[1])})")   # as if another tab signed in as someone else
-        await p1.fill('#del-confirm', 'delete'); await p1.click('#del-go'); await p1.wait_for_function("!document.getElementById('del-err').hidden", timeout=20000)
-        err = await ev(p1, "document.getElementById('del-err').innerText")
-        check('If another tab has signed in as someone else, the dialog refuses and deletes neither account', 'different account' in err and {'first@example.com', 'second@example.com'} <= {u['email'] for u in state()['users']}, err)
-        await ev(p1, f"localStorage.removeItem({json.dumps(tok[0])})")   # as if that tab then signed out
-        await ev(p1, "document.getElementById('del-err').hidden = true"); await p1.click('#del-go'); await p1.wait_for_function("!document.getElementById('del-err').hidden", timeout=20000)
-        err = await ev(p1, "document.getElementById('del-err').innerText")
-        check('If the sign-in has gone from this browser, the dialog says that instead, and nothing is frozen or deleted', 'signed out in another tab' in err and await ev(p1, 'Store.frozen') is False and {'first@example.com', 'second@example.com'} <= {u['email'] for u in state()['users']}, err)
-        await ctx1.close(); await ctx2.close()
-        # ---- another device of the same account: its next save is refused by the database and it signs itself out, even with a dialog open
-        ctxa, pa = await page_for(b, quiet_extra=NEG); await pa.goto(SITE); await settle(pa)
-        await sign_in(pa, 'twin@example.com', 'secret123', 'signup')
-        ctxb, pb = await page_for(b, quiet_extra=NEG); await pb.goto(SITE); await settle(pb)
-        await sign_in(pb, 'twin@example.com', 'secret123')
-        await nav(pa, 'config', 300); await pa.click('[data-act=delete-account]'); await pa.fill('#del-confirm', 'delete'); await pa.click('#del-go')
-        await pa.wait_for_function("S.mode === 'auth'", timeout=20000)
-        await ev(pb, "openModal('<h2>Some dialog</h2><p>left open</p>')")
-        await ev(pb, "S.settings.theme = 'dark'; save.settings()")
-        await pb.wait_for_function("S.mode === 'auth' && /was deleted/.test(document.querySelector('.auth-card')?.innerText || '')", timeout=20000)
-        check('Another device of a deleted account is refused on its next save and signs itself out with a clear message, closing any open dialog', await ev(pb, 'Object.keys(S.jobs).length') == 0 and await ev(pb, "!document.querySelector('.rail') && !document.querySelector('.modal')") and not [k for k in await ev(pb, 'Object.keys(localStorage)') if k.startswith('sb-')])
-        await ctxa.close(); await ctxb.close()
-        # ---- the sign-out request itself fails: the sign-in must still be removed from this browser
-        ctxo, po = await page_for(b, quiet_extra=NEG); await po.goto(SITE); await settle(po)
-        await sign_in(po, 'stuck@example.com', 'secret123', 'signup'); await nav(po, 'config', 300)
-        post('/__rpc', {'logoutFail': True})
-        await po.click('[data-act=delete-account]'); await po.fill('#del-confirm', 'delete'); await po.click('#del-go')
-        await po.wait_for_function("S.mode === 'auth' && /deleted/.test(document.querySelector('.auth-card')?.innerText || '')", timeout=40000)
-        check('Even if the sign-out request fails, the saved sign-in is removed from this browser', not any(u['email'] == 'stuck@example.com' for u in state()['users']) and not [k for k in await ev(po, 'Object.keys(localStorage)') if k.startswith('sb-')])
-        post('/__rpc', {}); await ctxo.close()
-        # ---- no Supabase keys: single-browser mode
-        ctx3, p3 = await page_for(b, cloud=False); await p3.goto(SITE); await settle(p3)
-        check('Without Supabase keys the site works in this browser only, starting empty', await ev(p3, 'S.mode') == 'local' and await ev(p3, "!!document.querySelector('.hero-start')") and 'saved in this browser only' in await content(p3))
-        await nav(p3, 'alerts')
-        check('…and explains that alerts need the cloud setup', 'Connect the cloud database first' in await content(p3))
-        await nav(p3, 'config', 300)
-        check('…and has no account to delete, only “Delete my data”', await ev(p3, "!document.querySelector('.danger-zone') && !!document.querySelector('[data-act=delete-all]')") and 'from this browser' in await content(p3))
-        await nav(p3, 'help', 300)
-        check('…and Help does not talk about closing an account', 'closing your account' not in await content(p3) and 'delete my account' not in (await content(p3)).lower())
-        await ctx3.close()
         await b.close()
     failed = sum(1 for r in RES if not r[1])
     print(f"\n==== site: {len(RES) - failed} passed, {failed} failed, {len(ERR)} page errors ====")

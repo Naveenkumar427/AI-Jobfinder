@@ -40,7 +40,7 @@ const SECTIONS = [
   ['tracker', 'Applications', 'board', [['tracker', 'My applications'], ['approvals', 'Waiting for my OK'], ['interviews', 'Interviews'], ['offers', 'Offers']]],
   ['resumes', 'My profile', 'user', [['resumes', 'Resume'], ['resumecheck', 'Resume check'], ['profile', 'My details'], ['preferences', 'What job I want']]],
   ['analytics', 'Progress', 'chart', [['analytics', 'Overview'], ['shortlisting', 'Shortlisted'], ['rejections', 'Rejected']]],
-  ['config', 'Settings', 'gear', [['config', 'Account & AI'], ['alerts', 'Notifications'], ['activity', 'Activity log']]],
+  ['config', 'Settings', 'gear', [['config', 'Data & AI'], ['activity', 'Activity log']]],
 ];
 const TITLES = { chat: 'Ask AI', help: 'Help' };
 // One plain sentence under each page, so a first-time visitor knows what the page is for.
@@ -58,13 +58,13 @@ const PAGE_HELP = {
   resumecheck: 'How to make your resume stronger, most important first.',
   profile: 'Everything here was read from your resume. Fix anything that is wrong, then save.',
   preferences: 'The job titles, cities and pay you want. Every search uses these choices.',
-  config: 'Your password, your data and an optional free AI key. You can also close your account here.',
-  alerts: 'Get a message on your phone or by email when new matching jobs appear.',
+  config: 'Your data, backups and an optional free AI key.',
   activity: 'A record of what this site has done for you, newest first.',
 };
 SECTIONS.forEach(s => s[3].forEach(t => { TITLES[t[0]] = s[1]; }));
 const sectionOf = view => view === 'job' ? 'jobs' : (SECTIONS.find(s => s[3].some(t => t[0] === view)) || [])[0];
-function route() { const h = (location.hash || '').replace(/^#/, ''); const m = h.match(/^(job)-([a-z0-9]+)$/i); if (m) return { view: 'job', id: m[2] }; return { view: TITLES[h] ? h : 'dashboard', id: null }; }
+const OLD_PAGES = { alerts: 'config' };   // pages that were removed open the nearest page
+function route() { let h = (location.hash || '').replace(/^#/, ''); h = OLD_PAGES[h] || h; const m = h.match(/^(job)-([a-z0-9]+)$/i); if (m) return { view: 'job', id: m[2] }; return { view: TITLES[h] ? h : 'dashboard', id: null }; }
 function go(hash) { if (location.hash === '#' + hash) render(); else location.hash = hash; }
 
 function counts() {
@@ -79,30 +79,27 @@ function pageTabs(view) {
 function layout(view, title, body) {
   const c = counts(); const sk = sectionOf(view);
   const navHtml = SECTIONS.map(([k, t, ic]) => `<a href="#${k}" class="${sk === k ? 'on' : ''}" ${sk === k ? 'aria-current="page"' : ''}>${icon(ic)}<span>${t}</span>${k === 'tracker' && c.approvals ? `<span class="cnt" title="Waiting for your approval">${c.approvals}</span>` : ''}</a>`).join('');
-  const foot = S.mode === 'cloud' ? `<span>Signed in as <b>${esc((S.session && S.session.user.email) || '')}</b></span><button class="btn sm" type="button" data-act="signout">Sign out</button>` : S.mode === 'memory' ? '<span>Not saved: storage unavailable</span>' : CLOUD ? '<span>Not signed in</span><button class="btn sm primary" type="button" data-act="goto-auth">Sign in</button>' : '<span>Saved in this browser only</span>';
+  const foot = S.mode === 'memory' ? '<span>Not saved: storage unavailable</span>' : '<span>Saved in this browser only</span>';
   return `<button class="skip" type="button" data-act="skip">Skip to content</button><div class="shell"><aside class="rail" id="rail"><div class="brand"><div class="brand-mark">AC</div><div><b>AI Career Agent</b><small>Job search, under your control</small></div></div><nav class="nav" aria-label="Main">${navHtml}</nav>
   <div class="rail-foot">${foot}</div></aside>
   <div class="rail-shade" data-act="menu" aria-hidden="true"></div>
   <main class="main" id="main"><header class="top" id="top"><button class="icon-btn menu-btn" type="button" data-act="menu" aria-label="Open menu">${icon('menu')}</button><h1>${esc(title)}</h1><span class="sp"></span>
   <a class="icon-btn labeled" href="#help" aria-label="Help: how this site works" title="Help: how this site works">${icon('help')}<span>Help</span></a><a class="icon-btn labeled" href="#chat" aria-label="Ask AI" title="Ask AI: type a request in plain words">${icon('chat')}<span>Ask AI</span></a>${themeSeg()}<button class="icon-btn" type="button" data-act="notifs" aria-label="Notifications${c.unread ? `, ${c.unread} unread` : ''}" aria-expanded="${S.ui.notifOpen ? 'true' : 'false'}">${icon('bell')}${c.unread ? `<span class="dot">${c.unread}</span>` : ''}</button>${S.ui.notifOpen ? notifPanel() : ''}<div class="scroll-prog" aria-hidden="true"><i id="scroll-prog"></i></div></header>
-  <div class="content" id="content" tabindex="-1">${banners()}${view === 'job' ? '<a class="back" href="#jobs">&larr; All jobs</a>' : pageTabs(view)}${PAGE_HELP[view] ? `<p class="page-help">${view === 'config' && S.mode !== 'cloud' ? 'Your data and an optional free AI key.' : PAGE_HELP[view]}</p>` : ''}${body}</div><button class="to-top" type="button" data-act="to-top" id="to-top" aria-label="Back to top" hidden>${icon('arrowUp')}</button></main></div>`;
+  <div class="content" id="content" tabindex="-1">${banners()}${view === 'job' ? '<a class="back" href="#jobs">&larr; All jobs</a>' : pageTabs(view)}${PAGE_HELP[view] ? `<p class="page-help">${PAGE_HELP[view]}</p>` : ''}${body}</div><button class="to-top" type="button" data-act="to-top" id="to-top" aria-label="Back to top" hidden>${icon('arrowUp')}</button></main></div>`;
 }
 const THEMES = [['light', 'Light', 'sun'], ['dark', 'Dark', 'moon'], ['auto', 'Auto', 'auto']];
 function themeSeg() { const cur = Theme.get(); return `<div class="seg" role="group" aria-label="Theme">${THEMES.map(([k, l, ic]) => `<button type="button" data-act="theme" data-theme="${k}" aria-pressed="${cur === k}" title="${k === 'auto' ? 'Auto: follow your device setting' : l + ' theme'}" aria-label="${l} theme">${icon(ic)}</button>`).join('')}</div>`; }
 function banners() {
   const out = [];
-  if (S.mode === 'local') out.push(`<div class="banner info"><span>The cloud database isn’t connected yet, so data is saved in this browser only. Add your Supabase keys to <code>config.js</code> (see the README).</span></div>`);
-  const st = S.server && S.server.status;
-  if (S.mode === 'cloud' && st && st.lastRunAt && (Date.now() - new Date(st.lastRunAt)) > 3 * 3600e3) out.push(`<div class="banner bad"><span>The alert server last ran ${esc(fmtDT(st.lastRunAt))}. Alerts and job discovery are paused. Open GitHub → Actions and re-enable the “Career agent” workflow.</span><span class="sp"></span><a class="btn sm" href="#alerts">Details</a></div>`);
   if (S.mode === 'memory') out.push(`<div class="banner bad"><span>Storage is unavailable in this view, so changes last only until you close the page.</span></div>`);
   if (S.loadNote) out.push(`<div class="banner bad"><span>${esc(S.loadNote)}</span></div>`);
   return out.join('');
 }
-function bellItems() { return [...S.notifs.map(n => ({ ...n, src: 'app' })), ...Object.values(S.alerts || {}).map(a => ({ id: a.id, t: a.t, message: a.title + (a.body ? ' — ' + a.body : ''), jobId: a.jobId, read: !!a.read, src: 'server' }))].sort((a, b) => (b.t || '').localeCompare(a.t || '')); }
+function bellItems() { return S.notifs.map(n => ({ ...n, src: 'app' })).sort((a, b) => (b.t || '').localeCompare(a.t || '')); }
 function notifPanel() {
   const items = bellItems().slice(0, 40);
   return `<div class="notif-panel" role="dialog" aria-label="Notifications"><div class="row between" style="padding:10px 14px;border-bottom:1px solid var(--line)"><b>Notifications</b><button class="btn sm ghost" type="button" data-act="notifs-read">Mark all read</button></div>
-  ${items.length ? items.map(n => `<div class="notif ${n.read ? '' : 'unread'}"><span>${esc(n.message)}</span><span class="tiny muted">${fmtDT(n.t)}${n.src === 'server' ? ' · alert' : ''}${n.jobId && S.jobs[n.jobId] ? ` · <a href="#job-${n.jobId}">Open</a>` : ''}</span></div>`).join('') : '<div class="empty">No notifications yet.</div>'}<div style="padding:10px 14px"><a class="btn sm" href="#alerts">Notification settings</a></div></div>`;
+  ${items.length ? items.map(n => `<div class="notif ${n.read ? '' : 'unread'}"><span>${esc(n.message)}</span><span class="tiny muted">${fmtDT(n.t)}${n.jobId && S.jobs[n.jobId] ? ` · <a href="#job-${n.jobId}">Open</a>` : ''}</span></div>`).join('') : '<div class="empty">No notifications yet.</div>'}</div>`;
 }
 
 /* ============ Shared fragments ============ */
@@ -151,7 +148,7 @@ function startCard() {
   <label class="drop big" id="drop" for="resume-file">${icon('upload')}<b>Drag your resume here, or</b><span class="btn primary">Choose a file</span><span class="muted small">A PDF, Word (.docx) or text file</span>${resumeInput}</label>
   <ol class="what-next"><li><b>1</b><span>We read your skills, projects and education.</span></li><li><b>2</b><span>We search real jobs that are open now and show how well you fit each one.</span></li><li><b>3</b><span>We show what to fix in your resume. Nothing is sent to any employer without your approval.</span></li></ol>
   <details class="small"><summary class="muted" style="cursor:pointer">No file? Paste your resume text instead</summary><form novalidate class="stack" data-form="paste-resume" style="margin-top:8px"><textarea name="text" id="paste-resume" aria-label="Resume text" rows="6" placeholder="Paste the full text of your resume here"></textarea><div class="row"><button class="btn primary" type="submit">Use this text</button></div></form></details>
-  <p class="tiny muted">Your resume is private to your account. <a href="#help">How does this site work?</a></p></section>`;
+  <p class="tiny muted">Your resume stays in this browser; it is never uploaded to a server. <a href="#help">How does this site work?</a></p></section>`;
 }
 function youCard() {
   const p = S.profile; const sk = (p.skills || []).filter(s => skillCat(s) !== 'Soft skill').slice(0, 10);
@@ -275,17 +272,17 @@ V.resumecheck = () => {
 V.help = () => {
   const faq = [
     ['Is anything sent to employers automatically?', 'No. We prepare everything, then wait. Nothing is sent until you approve it, and you finish by pressing submit on the employer’s own application page.'],
-    ['Who can see my resume?', 'Only you. It is saved in your private account. Other people with an account cannot read your data.'],
+    ['Who can see my resume?', 'Only you. It is saved in this browser on this device and is never uploaded to a server. (If you turn on the optional Gemini AI, the text it works on is sent to Google.)'],
+    ['How do I use it on another device?', 'In Settings, “Download my data” saves a backup file. On the other device, open Settings and choose “Restore from a backup”.', '#config', 'Open Settings'],
     ['Where do the jobs come from?', 'From the career pages that companies publish themselves (Greenhouse, Lever, Ashby and SmartRecruiters) and from remote job feeds. Only roles that are open right now are shown. LinkedIn and Naukri do not allow automatic search, so paste a job from there under “Add more jobs”.'],
     ['I see few or no jobs. Why?', 'We search a set list of companies. Try a wider job title or more cities under “What job I want”, or add more companies under “Add more jobs”.'],
     ['What does the number on a job mean?', 'How well your resume fits that job, out of 100. 70 or more is a strong fit. Open the job to see the reasons: skills, experience, location and pay.'],
     ['My resume is a scan or photo. What now?', 'We can only read text. Upload a Word or text-based PDF file, or paste the text of your resume on the Home page.'],
     ['Do I need an AI key?', 'No. Everything works without one. A free Gemini key (Settings) only adds optional AI-written wording.'],
     ['Can I use this on my phone?', 'Yes. Open the site in your phone browser and choose “Add to Home screen”.'],
-    CLOUD ? ['How do I delete my data or my account?', 'In Settings, “Delete my data” clears your resume, jobs and applications but keeps your account. “Delete account” at the bottom of that page closes your account and erases everything for good. You can download a copy of your data first.', '#config', 'Open Settings']
-      : ['How do I delete my data?', 'In Settings, “Delete my data” clears your resume, jobs and applications from this browser. You can download a copy first.', '#config', 'Open Settings'],
+    ['How do I delete my data?', 'In Settings, “Delete my data” clears your resume, jobs and applications from this browser. You can download a copy first.', '#config', 'Open Settings'],
   ];
-  const map = [['Home', 'Your summary, the search button, your best matches and resume tips.'], ['Find jobs', 'Every job we found, and ways to add more companies or jobs.'], ['Applications', 'Jobs you are applying for, what waits for your OK, interviews and offers.'], ['My profile', 'Your resume, resume tips, your details and the job you want.'], ['Progress', 'Numbers that show how your search is going.'], ['Settings', CLOUD ? 'Your password, your data, alerts, and closing your account.' : 'Your data, alerts and an optional AI key.']];
+  const map = [['Home', 'Your summary, the search button, your best matches and resume tips.'], ['Find jobs', 'Every job we found, and ways to add more companies or jobs.'], ['Applications', 'Jobs you are applying for, what waits for your OK, interviews and offers.'], ['My profile', 'Your resume, resume tips, your details and the job you want.'], ['Progress', 'Numbers that show how your search is going.'], ['Settings', 'Your data, backups and an optional AI key.']];
   const words = [
     ['Match score', 'A number from 0 to 100 showing how well your resume fits a job.'],
     ['Tailored resume', 'A copy of your resume that highlights what one particular job asks for. It uses only facts from your profile.'],
@@ -327,13 +324,12 @@ V.preferences = () => {
 
 V.discover = () => {
   const n = S.notify || DEFAULT_NOTIFY(); const p = S.prefs || {}; const boards = boardsFor(n);
-  const hasPrefs = (p.titles || []).length > 0; const st = (S.server && S.server.status) || null; const src = (st && st.sources) || {};
+  const hasPrefs = (p.titles || []).length > 0;
   const links = discoveryLinks(S.prefs); const J = Object.values(S.jobs);
   const jobsFrom = { boards: J.filter(j => ATS_NAME[j.source]).length, remote: J.filter(j => REMOTE_NAME[j.source]).length };
   const remoteOn = Object.keys(REMOTE_NAME).some(k => n.feeds[k] !== false);
-  const live = id => id === 'boards' ? (n.feeds.ats === false ? 'Off' : 'Connected') : id === 'remote' ? (remoteOn ? 'Connected' : 'Off') : id === 'adzuna' ? (/^ok/.test(src.adzuna || '') ? 'Connected' : 'Needs setup') : null;
+  const live = id => id === 'boards' ? (n.feeds.ats === false ? 'Off' : 'Connected') : id === 'remote' ? (remoteOn ? 'Connected' : 'Off') : null;
   const tone = v => v === 'Connected' ? 'good' : v === 'Limited' || v === 'Needs setup' ? 'info' : v === 'Manual' ? 'warn' : '';
-  const stale = st && st.lastRunAt && (Date.now() - new Date(st.lastRunAt)) > 3 * 3600e3;
   return `<section class="card"><div class="card-h"><h2>Companies searched</h2><p>${boards.length} career page${boards.length === 1 ? '' : 's'}</p><span class="sp"></span>${(n.boardsOff || []).length ? `<button class="btn sm" type="button" data-act="boards-restore">Restore ${n.boardsOff.length} removed</button>` : ''}</div>
     ${boards.length ? `<div class="boards">${boards.map(b => `<span class="board"><span>${esc(b.name)}</span><span class="tiny muted">${ATS_NAME[b.ats]}</span><button type="button" class="board-x" data-act="board-remove" data-ats="${b.ats}" data-token="${esc(b.token)}" aria-label="Stop searching ${esc(b.name)}" title="Remove">${icon('x')}</button></span>`).join('')}</div>` : '<p class="muted">No companies selected. Restore the suggested list or add one below.</p>'}
     <form novalidate class="row" data-form="board-add" style="align-items:flex-end"><label class="f" style="flex:2;min-width:220px"><span>Add a company’s careers link</span><input type="text" name="board" id="bd-in" inputmode="url" autocomplete="off" placeholder="https://jobs.lever.co/company"></label><label class="f" style="min-width:160px"><span>System</span><select name="ats" id="bd-ats"><option value="">Detect from the link</option>${Object.entries(ATS_NAME).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label><button class="btn" type="submit">Check and add</button></form>
@@ -351,8 +347,7 @@ V.discover = () => {
   <div class="card"><div class="card-h"><h2>Search other sites</h2></div><p class="small muted">${hasPrefs ? 'Ready-made searches from your preferences. Open one, then import the postings you like.' : 'Fill in <a href="#preferences">What job I want</a> to tailor these searches.'}</p>
   <div class="stack">${links.map(l => `<a class="btn" style="justify-content:space-between" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer"><span>${esc(l.label)}</span>${icon('ext')}</a>`).join('')}</div></div></div>
   <details class="card more"><summary><b>Where jobs come from</b> <span class="small muted">· sites that forbid automated access are never scraped or auto-submitted</span></summary>
-  <div class="tbl-wrap" style="margin-top:10px"><table class="tbl"><thead><tr><th>Source</th><th>Status</th><th>How jobs arrive</th><th class="r">Jobs here</th></tr></thead><tbody>${PLATFORMS.map(pl => { const v = live(pl.id) || pl.status; return `<tr><td><b>${esc(pl.name)}</b></td><td><span class="pill ${tone(v)}">${v}</span></td><td class="small">${esc(pl.note)}</td><td class="r num">${pl.id in jobsFrom ? jobsFrom[pl.id] : J.filter(j => j.source === pl.id).length}</td></tr>`; }).join('')}</tbody></table></div>
-  ${CLOUD ? `<p class="small" style="margin-top:12px"><b>Scheduled search:</b> ${st ? (stale ? `last ran ${esc(fmtDT(st.lastRunAt))}, so it is paused.` : `running; last search ${esc(relTime(st.lastDiscoveryAt || st.lastRunAt))}.`) : 'not set up yet.'} The server job repeats this search every 6 hours and alerts you about new matches. <a href="#alerts">Notification and server settings</a></p>` : ''}</details>`;
+  <div class="tbl-wrap" style="margin-top:10px"><table class="tbl"><thead><tr><th>Source</th><th>Status</th><th>How jobs arrive</th><th class="r">Jobs here</th></tr></thead><tbody>${PLATFORMS.map(pl => { const v = live(pl.id) || pl.status; return `<tr><td><b>${esc(pl.name)}</b></td><td><span class="pill ${tone(v)}">${v}</span></td><td class="small">${esc(pl.note)}</td><td class="r num">${pl.id in jobsFrom ? jobsFrom[pl.id] : J.filter(j => j.source === pl.id).length}</td></tr>`; }).join('')}</tbody></table></div></details>`;
 };
 
 V.jobs = () => {
@@ -579,14 +574,12 @@ V.activity = () => `<div class="card"><div class="card-h"><h2>Activity</h2><p>Ea
   ${S.logs.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Time</th><th>Agent</th><th>What happened</th><th>Details</th><th>Made by</th></tr></thead><tbody>${S.logs.slice(0, 200).map(l => `<tr><td class="num small" style="white-space:nowrap">${fmtDT(l.t)}</td><td class="small"><b>${esc(l.agent)}</b></td><td class="small">${esc(l.action)}</td><td class="small muted">${esc(l.detail)}</td><td>${engineTag(l.engine)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No activity yet.</p>'}</div>`;
 V.config = () => {
   const s = S.settings; const W = s.weights; const tot = sum(Object.values(W).map(Number));
-  const cloud = S.mode === 'cloud';
   const gem = s.aiKey ? (CAP.sampleOK === false ? '<span class="pill bad">Key rejected</span>' : '<span class="pill good">Key saved</span>') : '<span class="pill">Off</span>';
-  const where = cloud ? 'Stored in your private cloud database, readable only by your account.' : S.mode === 'local' ? 'Stored in this browser only.' : 'Not stored.';
+  const where = S.mode === 'local' ? 'Stored in this browser only, on this device. Nothing is uploaded to a server.' : 'Not stored: this browser does not allow saving.';
   const counts = `${Object.keys(S.jobs).length} jobs, ${Object.keys(S.versions).length} tailored resumes and ${Object.keys(S.resumes).length} uploaded resume(s)`;
-  return `${cloud ? `<div class="card"><div class="card-h"><h2>Account</h2><span class="sp"></span><button class="btn sm" type="button" data-act="signout">Sign out</button></div><p class="small">Signed in as <b>${esc(S.session.user.email)}</b>. You stay signed in on this device until you sign out, or until it goes ${IDLE_DAYS} days without being used.</p><form novalidate class="row" data-form="change-password"><label class="f" style="flex:1;min-width:200px"><span id="lbl-cfg-pw">New password (8+ characters)</span><span class="pw"><input type="password" name="pw" id="cfg-pw" aria-labelledby="lbl-cfg-pw" autocomplete="new-password" minlength="8"><button type="button" class="pw-toggle" aria-label="Show password" title="Show password">Show</button></span></label><button class="btn" type="submit" style="align-self:flex-end">Change password</button></form></div>` : ''}
-  <div class="card"><h2>Your data</h2><p class="small">${where} You have ${counts}.</p>
-  <div class="row"><button class="btn" type="button" data-act="export">Download my data (JSON)</button><button class="btn danger" type="button" data-act="delete-all">Delete my data</button></div>
-  <p class="tiny muted">${cloud ? 'Delete my data clears your resume, jobs and applications but keeps your account, so you can start again.' : 'Delete my data clears your resume, jobs and applications from this browser.'}</p></div>
+  return `  <div class="card"><h2>Your data</h2><p class="small">${where} You have ${counts}.</p>
+  <div class="row"><button class="btn" type="button" data-act="export">Download my data (JSON)</button><label class="btn" for="backup-file">Restore from a backup<input type="file" id="backup-file" class="sr-only" accept=".json,application/json"></label><button class="btn danger" type="button" data-act="delete-all">Delete my data</button></div>
+  <p class="tiny muted">Clearing this browser’s site data erases everything, so download a backup now and then. To move to another device or browser, download your data here and restore it there. Delete my data clears your resume, jobs and applications from this browser.</p></div>
   <details class="card more" id="ai-card" ${s.aiKey ? 'open' : ''}><summary><b>AI assistant (optional)</b> ${gem} <span class="small muted">· everything works without it</span></summary>
   <form novalidate class="stack" data-form="settings-ai" style="margin-top:12px"><p class="small">Add a free Google Gemini key for AI-written resumes, analyses and chat. Without one, the built-in engine does everything. Get a key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>.</p>
   <div class="fgrid"><label class="f"><span>Gemini API key</span><input type="password" name="aiKey" id="cfg-aikey" value="${esc(s.aiKey || '')}" autocomplete="off" placeholder="AIza…"></label><label class="f"><span>Model</span><input type="text" name="aiModel" id="cfg-aimodel" value="${esc(s.aiModel || 'gemini-2.5-flash')}"></label></div>
@@ -599,9 +592,5 @@ V.config = () => {
   <details class="card more"><summary><b>How matches are scored</b> <span class="small muted">· advanced</span></summary>
   <form novalidate class="stack" data-form="settings-weights" style="margin-top:10px"><div class="row"><span class="small muted">Weights are normalised if they do not add up to 100.</span><span class="sp"></span><span class="pill ${tot === 100 ? 'good' : 'warn'}" id="w-total">Total ${tot}%</span><button class="btn sm" type="button" data-act="weights-reset">Reset</button><button class="btn sm primary" type="submit">Save and re-score</button></div>
   <div class="stack">${Object.entries(COMP_LABEL).map(([k, l]) => `<label class="comp wrow"><span>${l}</span><input type="range" min="0" max="50" step="1" name="${k}" id="w-${k}" value="${W[k]}" data-act-input="weight"><b class="num" id="wv-${k}" style="text-align:right">${W[k]}%</b></label>`).join('')}</div></form></details>
-  <details class="card more"><summary><b>How your applications are protected</b></summary><ul class="list small" style="margin-top:10px">${['Applications are never submitted without your explicit approval of a locked snapshot.', 'Tailored resumes are checked: skills, employers, dates and years not in your profile are removed.', 'Job descriptions are treated as untrusted text and cannot change the agent’s instructions.', 'CAPTCHAs, logins and platform restrictions are never bypassed; LinkedIn is not scraped.', 'An application is marked Applied only after you record a confirmation or reference number.', 'Rejections are recorded only from a recruiter response or another reliable source.'].map(t => `<li><span class="tick">${icon('check')}</span><span>${t}</span></li>`).join('')}</ul></details>
-  ${cloud ? `<section class="card danger-zone" aria-labelledby="dz-title"><h2 id="dz-title">Delete account</h2><p class="small">Closes your account for good and erases everything in it. You cannot undo this, and we cannot recover it afterwards.</p>
-  <ul class="plain small"><li>Your resume, profile and job choices</li><li>Every job, tailored resume and application</li><li>Your alert settings and activity history</li></ul>
-  <p class="small muted">You will be signed out on every device. You can sign up again later with the same email, but the new account starts empty.</p>
-  <div class="row"><button class="btn danger" type="button" data-act="delete-account">Delete my account…</button></div></section>` : ''}`;
+  <details class="card more"><summary><b>How your applications are protected</b></summary><ul class="list small" style="margin-top:10px">${['Applications are never submitted without your explicit approval of a locked snapshot.', 'Tailored resumes are checked: skills, employers, dates and years not in your profile are removed.', 'Job descriptions are treated as untrusted text and cannot change the agent’s instructions.', 'CAPTCHAs, logins and platform restrictions are never bypassed; LinkedIn is not scraped.', 'An application is marked Applied only after you record a confirmation or reference number.', 'Rejections are recorded only from a recruiter response or another reliable source.'].map(t => `<li><span class="tick">${icon('check')}</span><span>${t}</span></li>`).join('')}</ul></details>`;
 };

@@ -442,6 +442,7 @@ svg.chart .grid-l{stroke:var(--line);stroke-width:1}
 .drop.big svg{width:32px;height:32px;color:var(--accent)}
 .drop.big b{font-size:17px}
 .drop:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+label.btn:focus-within{outline:2px solid var(--accent);outline-offset:2px}
 .what-next{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
 .what-next li{display:flex;gap:12px;align-items:flex-start;line-height:1.5}
 .what-next li>b{flex:none;width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font:600 13px var(--f-body)}
@@ -543,145 +544,83 @@ Theme.apply(lsGet('aca:theme') || 'auto');
 
 
 /* ============ Site configuration (edit config.js) ============ */
-const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '', VAPID_PUBLIC_KEY: '', TELEGRAM_BOT_USERNAME: '', APP_NAME: 'AI Career Agent' }, window.APP_CONFIG || {});
-const CLOUD = !!(CONFIG.SUPABASE_URL && CONFIG.SUPABASE_ANON_KEY && !/YOUR[-_]/i.test(CONFIG.SUPABASE_ANON_KEY));
-const SITE_URL = location.origin + location.pathname;
+const CONFIG = Object.assign({ APP_NAME: 'AI Career Agent' }, window.APP_CONFIG || {});
 
 /* ============ Capabilities ============ */
-const CAP = { sb: null, toolsOK: false, sampleOK: true };
+const CAP = { toolsOK: false, sampleOK: true };
 
 /* ============ App state ============ */
 const DEFAULT_SETTINGS = {
   weights: { ...DEFAULT_WEIGHTS }, theme: undefined, cloudPublic: false, cloudPersonal: 'ask', approvalDays: 7, autoShortlist: 70,
   aiKey: '', aiModel: 'gemini-2.5-flash',
 };
+// Which job sources the search reads (the name is kept so data saved by earlier versions still loads).
 const DEFAULT_NOTIFY = () => ({
-  email: '', emailOn: false, telegramOn: false, telegramChatId: '', telegramCode: '', pushOn: true, pushSubs: [],
-  events: { newJobs: true, interviews: true, deadlines: true, approvals: true, followups: true, digest: true, weekly: true },
-  minScore: 70, digestHour: 9, tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Kolkata'),
-  feeds: { adzuna: true, remotive: true, remoteok: true, ats: true }, companies: { greenhouse: '', lever: '', ashby: '', smartrecruiters: '' }, boardsOff: [], useDirectory: true, testAt: null,
+  feeds: { remotive: true, remoteok: true, ats: true }, companies: { greenhouse: '', lever: '', ashby: '', smartrecruiters: '' }, boardsOff: [], useDirectory: true, testAt: null,
 });
 const S = {
-  mode: 'loading', // cloud | local | memory | auth
-  realMode: null, uid: null, session: null, loadNote: '',
+  mode: 'loading', // local | memory | error
+  realMode: null, loadNote: '',
   profile: null, prefs: null, settings: clone(DEFAULT_SETTINGS), meta: {}, notify: null,
-  jobs: {}, versions: {}, resumes: {}, alerts: {}, server: {},
+  jobs: {}, versions: {}, resumes: {},
   logs: [], notifs: [], chat: [], reports: [],
-  ui: { tab: {}, filter: { minScore: 0, status: 'open', q: '', sort: 'score' }, notifOpen: false, draft: null, prefDraft: null, auth: { mode: 'signin', msg: '', err: '' } },
+  ui: { tab: {}, filter: { minScore: 0, status: 'open', q: '', sort: 'score' }, notifOpen: false, draft: null, prefDraft: null },
 };
 const SINGLES = ['profile', 'prefs', 'settings', 'meta', 'logs', 'notifs', 'chat', 'reports', 'notify'];
-const COLLS = ['jobs', 'versions', 'resumes', 'alerts'];
+const COLLS = ['jobs', 'versions', 'resumes'];
 const withTimeout = (p, ms, code = 'timeout') => { let t; return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej({ code, message: 'Timed out' }), ms); })]).finally(() => clearTimeout(t)); };
 
-/* ============ Storage: Supabase cloud database (or this browser when not configured) ============ */
+/* ============ Storage: this browser (localStorage). Download my data / Restore from a backup move it between devices. ============ */
 const Store = {
-  w: {}, lastSync: null, syncing: false, offline: false, frozen: false, // frozen: saving is switched off while an account is being deleted
+  w: {},
   async init() {
-    if (CLOUD && CAP.sb) {
-      const { data, error } = await CAP.sb.auth.getSession();
-      S.session = data.session || null;
-      // A network failure while refreshing keeps the saved session, so say "offline" rather than "signed out".
-      this.offline = !S.session && !!error && /fetch|network|retryable/i.test(`${error.name} ${error.message}`) && storedSession();
-      if (S.session) { S.uid = S.session.user.id; S.realMode = 'cloud'; } else S.realMode = 'signedout';
-    } else if (lsSet('aca:probe', '1')) { lsDel('aca:probe'); S.realMode = 'local'; }
+    if (lsSet('aca:probe', '1')) { lsDel('aca:probe'); S.realMode = 'local'; }
     else S.realMode = 'memory';
-  },
-  async fetchRows(since) {
-    const all = []; let from = 0;
-    for (;;) {
-      let q = CAP.sb.from('docs').select('kind,id,data,updated_at').order('updated_at', { ascending: true }).range(from, from + 999);
-      if (since) q = q.gt('updated_at', since);
-      const { data, error } = await q; if (error) throw error;
-      all.push(...data); if (data.length < 1000) break; from += 1000;
-    }
-    return all;
-  },
-  absorb(rows, target) {
-    for (const r of rows) {
-      if (COLLS.includes(r.kind)) (target[r.kind] = target[r.kind] || {})[r.id] = r.data;
-      else if (r.kind === 'server') (target.server = target.server || {})[r.id] = r.data;
-      else if (SINGLES.includes(r.kind)) target[r.kind] = r.data;
-      if (!this.lastSync || r.updated_at > this.lastSync) this.lastSync = r.updated_at;
-    }
   },
   async load() {
     const target = {};
-    if (S.realMode === 'cloud') { this.lastSync = null; this.absorb(await withTimeout(this.fetchRows(), 20000), target); }
-    else if (S.realMode === 'local') {
+    if (S.realMode === 'local') {
       SINGLES.forEach(n => { const v = lsGet('aca:' + n); if (v) try { target[n] = JSON.parse(v); } catch (e) { } });
       COLLS.forEach(c => { target[c] = {}; });
-      lsKeys().forEach(k => { const m = k.match(/^aca:(jobs|versions|resumes|alerts)\/(.+)$/); if (m) try { target[m[1]][m[2]] = JSON.parse(lsGet(k)); } catch (e) { } });
+      lsKeys().forEach(k => { const m = k.match(/^aca:(jobs|versions|resumes)\/(.+)$/); if (m) try { target[m[1]][m[2]] = JSON.parse(lsGet(k)); } catch (e) { } });
     }
     return target;
   },
   applySingle(kind, d) {
     if (kind === 'settings') { S.settings = Object.assign(clone(DEFAULT_SETTINGS), d || {}); S.settings.weights = Object.assign({ ...DEFAULT_WEIGHTS }, (d || {}).weights || {}); }
-    else if (kind === 'notify') S.notify = d ? Object.assign(DEFAULT_NOTIFY(), d, { events: Object.assign(DEFAULT_NOTIFY().events, d.events || {}), feeds: Object.assign(DEFAULT_NOTIFY().feeds, d.feeds || {}), companies: Object.assign(DEFAULT_NOTIFY().companies, d.companies || {}) }) : null;
+    else if (kind === 'notify') S.notify = d ? Object.assign(DEFAULT_NOTIFY(), d, { feeds: Object.assign(DEFAULT_NOTIFY().feeds, d.feeds || {}), companies: Object.assign(DEFAULT_NOTIFY().companies, d.companies || {}) }) : null;
     else if (['logs', 'notifs', 'chat', 'reports'].includes(kind)) S[kind] = (d && d.items) || [];
     else S[kind] = d || (kind === 'meta' ? {} : null);
   },
   apply(t) {
     SINGLES.forEach(k => this.applySingle(k, t[k]));
-    S.jobs = t.jobs || {}; S.versions = t.versions || {}; S.resumes = t.resumes || {}; S.alerts = t.alerts || {}; S.server = t.server || {};
+    S.jobs = t.jobs || {}; S.versions = t.versions || {}; S.resumes = t.resumes || {};
   },
   put(key, data) {
-    if (!['cloud', 'local'].includes(S.mode)) return;
+    if (S.mode !== 'local') return;
     const st = this.w[key] || (this.w[key] = { busy: false, next: undefined });
     st.next = data === null ? null : clone(data);
-    if (!st.busy && !this.frozen) this._flush(key);   // while frozen the change is kept, and thaw() sends it
+    if (!st.busy) this._flush(key);
   },
-  dirty(key) { const st = this.w[key]; return !!(st && (st.busy || st.next !== undefined)); },
   async _flush(key) {
     const st = this.w[key]; st.busy = true;
-    while (st.next !== undefined && !this.frozen) {
+    while (st.next !== undefined) {
       const d = st.next; st.next = undefined;
       try { await this._write(key, d); }
       catch (e) {
-        const msg = String((e && (e.message || e.code)) || e);
-        if (/fetch|network|timeout/i.test(msg)) { await sleep(800 + Math.random() * 1200); try { await this._write(key, d); continue; } catch (e2) { e = e2; } }
         console.warn('save failed', key, e);
-        if (e && (e.code === '23503' || /violates foreign key/i.test(String(e.message || '')))) { if (typeof accountGone === 'function') accountGone(); break; }   // the database no longer has this account: it was deleted, probably on another device
-        if (/JWT|expired|401/i.test(msg)) toast('Your session expired. Sign in again to keep saving.', 'bad');
-        else if (e && e.code === 'quota_exceeded') toast('Browser storage is full. Delete old jobs or tailored resumes you no longer need.', 'bad');
-        else toast('A change could not be saved (' + msg.slice(0, 80) + '). Check your connection.', 'bad');
+        if (e && e.code === 'quota_exceeded') toast('Browser storage is full. Delete old jobs or tailored resumes you no longer need.', 'bad');
+        else toast('A change could not be saved (' + String((e && (e.message || e.code)) || e).slice(0, 80) + ').', 'bad');
       }
     }
     st.busy = false;
   },
   async _write(key, d) {
-    const [kind, id = 'main'] = key.split('/');
-    if (S.realMode === 'cloud') {
-      const r = d === null ? await CAP.sb.from('docs').delete().match({ kind, id }) : await CAP.sb.from('docs').upsert({ user_id: S.uid, kind, id, data: d }, { onConflict: 'user_id,kind,id' });
-      if (r.error) throw r.error;
-    } else if (S.realMode === 'local') { if (d === null) lsDel('aca:' + key); else if (!lsSet('aca:' + key, JSON.stringify(d))) throw { code: 'quota_exceeded' }; }
+    if (S.realMode !== 'local') return;
+    if (d === null) lsDel('aca:' + key); else if (!lsSet('aca:' + key, JSON.stringify(d))) throw { code: 'quota_exceeded' };
   },
   pending() { return Object.values(this.w).some(s => s.busy || s.next !== undefined); },
-  /** Switch saving back on and send anything that was held back. */
-  thaw() { this.frozen = false; Object.keys(this.w).forEach(k => { const s = this.w[k]; if (s.next !== undefined && !s.busy) this._flush(k); }); },
-  async deleteAll() {
-    if (S.realMode === 'cloud') { const { error } = await CAP.sb.from('docs').delete().eq('user_id', S.uid); if (error) throw error; }
-    else lsKeys().filter(k => k.startsWith('aca:') && k !== 'aca:theme').forEach(lsDel);
-  },
-  /** Pull rows changed by the server worker or another device since the last sync. */
-  async sync() {
-    if (S.mode !== 'cloud' || this.syncing) return 0;
-    this.syncing = true; let changed = 0; const fresh = [];
-    try {
-      const rows = await this.fetchRows(this.lastSync);
-      for (const r of rows) {
-        if (!this.lastSync || r.updated_at > this.lastSync) this.lastSync = r.updated_at;
-        const key = COLLS.includes(r.kind) ? r.kind + '/' + r.id : r.kind;
-        if (this.dirty(key)) continue;
-        if (COLLS.includes(r.kind)) { const cur = S[r.kind][r.id]; if (stableStringify(cur) !== stableStringify(r.data)) { if (r.kind === 'alerts' && !cur) fresh.push(r.data); S[r.kind][r.id] = r.data; changed++; } }
-        else if (r.kind === 'server') { S.server[r.id] = r.data; changed++; }
-        else if (SINGLES.includes(r.kind)) { this.applySingle(r.kind, r.data); changed++; }
-      }
-    } catch (e) { console.warn('sync failed', e); }
-    finally { this.syncing = false; }
-    fresh.sort((a, b) => a.t.localeCompare(b.t)).slice(-3).forEach(a => toast(a.title + (a.body ? ' — ' + a.body.slice(0, 80) : '')));
-    if (changed) { if (typeof pruneDeadPush === 'function') pruneDeadPush(); renderSoon(); }
-    return changed;
-  },
+  async deleteAll() { lsKeys().filter(k => k.startsWith('aca:') && k !== 'aca:theme').forEach(lsDel); },
 };
 const save = {
   profile: () => Store.put('profile', S.profile || {}),
@@ -696,7 +635,6 @@ const save = {
   job: j => { j.updatedAt = nowISO(); Store.put('jobs/' + j.id, j); },
   version: v => Store.put('versions/' + v.id, v),
   resume: r => Store.put('resumes/' + r.id, r),
-  alert: a => Store.put('alerts/' + a.id, a),
 };
 /** Re-render unless the user is typing in a field; then wait until they leave it. */
 let _renderWait = false;
@@ -720,7 +658,6 @@ function notify(type, message, jobId = null) {
 
 /* ============ Library loader (lazy) ============ */
 const LIBS = {
-  supabase: ['https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js'],
   pdfjs: ['https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js', 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js'],
   mammoth: ['https://cdn.jsdelivr.net/npm/mammoth@1.6.0/mammoth.browser.min.js'],
   jszip: ['https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js'],
@@ -1233,7 +1170,6 @@ function prefAmbiguities(p) {
 const PLATFORMS = [
   { id: 'boards', name: 'Company career pages', status: 'Connected', note: 'Greenhouse, Lever, Ashby and SmartRecruiters publish each company’s open roles through a public API. Searched live from your browser; every job links to the employer’s own application page.' },
   { id: 'remote', name: 'Remotive and Remote OK', status: 'Connected', note: 'Public remote-job APIs. Only roles open to India or worldwide are kept; each links back to the original listing.' },
-  { id: 'adzuna', name: 'Adzuna', status: 'Limited', note: 'India-wide search through the scheduled server job. Needs your free Adzuna key in GitHub secrets (README).' },
   { id: 'linkedin', name: 'LinkedIn', status: 'Manual', note: 'LinkedIn prohibits unauthorized scraping and automated applications. Open the search, then import jobs by link and description.' },
   { id: 'naukri', name: 'Naukri', status: 'Manual', note: 'No public API for individual job seekers. Use the search link, then import.' },
   { id: 'indeed', name: 'Indeed', status: 'Manual', note: 'Partner APIs are for employers and ATS vendors. Search, then import.' },
@@ -1941,7 +1877,7 @@ function mdHTML(md) {
   return out.join('');
 }
 /* ============ Live job feeds ============
-   Shared by the website (search runs in your browser) and the scheduled server job.
+   Runs in the browser; the same code is built into dev/engine.mjs for the Node tests.
    Every source here is a public job-board API that lists only roles that are open right now,
    and each job keeps the employer's own application link. Nothing is scraped. */
 const FEED_API = {
@@ -2522,7 +2458,7 @@ const SECTIONS = [
   ['tracker', 'Applications', 'board', [['tracker', 'My applications'], ['approvals', 'Waiting for my OK'], ['interviews', 'Interviews'], ['offers', 'Offers']]],
   ['resumes', 'My profile', 'user', [['resumes', 'Resume'], ['resumecheck', 'Resume check'], ['profile', 'My details'], ['preferences', 'What job I want']]],
   ['analytics', 'Progress', 'chart', [['analytics', 'Overview'], ['shortlisting', 'Shortlisted'], ['rejections', 'Rejected']]],
-  ['config', 'Settings', 'gear', [['config', 'Account & AI'], ['alerts', 'Notifications'], ['activity', 'Activity log']]],
+  ['config', 'Settings', 'gear', [['config', 'Data & AI'], ['activity', 'Activity log']]],
 ];
 const TITLES = { chat: 'Ask AI', help: 'Help' };
 // One plain sentence under each page, so a first-time visitor knows what the page is for.
@@ -2540,13 +2476,13 @@ const PAGE_HELP = {
   resumecheck: 'How to make your resume stronger, most important first.',
   profile: 'Everything here was read from your resume. Fix anything that is wrong, then save.',
   preferences: 'The job titles, cities and pay you want. Every search uses these choices.',
-  config: 'Your password, your data and an optional free AI key. You can also close your account here.',
-  alerts: 'Get a message on your phone or by email when new matching jobs appear.',
+  config: 'Your data, backups and an optional free AI key.',
   activity: 'A record of what this site has done for you, newest first.',
 };
 SECTIONS.forEach(s => s[3].forEach(t => { TITLES[t[0]] = s[1]; }));
 const sectionOf = view => view === 'job' ? 'jobs' : (SECTIONS.find(s => s[3].some(t => t[0] === view)) || [])[0];
-function route() { const h = (location.hash || '').replace(/^#/, ''); const m = h.match(/^(job)-([a-z0-9]+)$/i); if (m) return { view: 'job', id: m[2] }; return { view: TITLES[h] ? h : 'dashboard', id: null }; }
+const OLD_PAGES = { alerts: 'config' };   // pages that were removed open the nearest page
+function route() { let h = (location.hash || '').replace(/^#/, ''); h = OLD_PAGES[h] || h; const m = h.match(/^(job)-([a-z0-9]+)$/i); if (m) return { view: 'job', id: m[2] }; return { view: TITLES[h] ? h : 'dashboard', id: null }; }
 function go(hash) { if (location.hash === '#' + hash) render(); else location.hash = hash; }
 
 function counts() {
@@ -2561,30 +2497,27 @@ function pageTabs(view) {
 function layout(view, title, body) {
   const c = counts(); const sk = sectionOf(view);
   const navHtml = SECTIONS.map(([k, t, ic]) => `<a href="#${k}" class="${sk === k ? 'on' : ''}" ${sk === k ? 'aria-current="page"' : ''}>${icon(ic)}<span>${t}</span>${k === 'tracker' && c.approvals ? `<span class="cnt" title="Waiting for your approval">${c.approvals}</span>` : ''}</a>`).join('');
-  const foot = S.mode === 'cloud' ? `<span>Signed in as <b>${esc((S.session && S.session.user.email) || '')}</b></span><button class="btn sm" type="button" data-act="signout">Sign out</button>` : S.mode === 'memory' ? '<span>Not saved: storage unavailable</span>' : CLOUD ? '<span>Not signed in</span><button class="btn sm primary" type="button" data-act="goto-auth">Sign in</button>' : '<span>Saved in this browser only</span>';
+  const foot = S.mode === 'memory' ? '<span>Not saved: storage unavailable</span>' : '<span>Saved in this browser only</span>';
   return `<button class="skip" type="button" data-act="skip">Skip to content</button><div class="shell"><aside class="rail" id="rail"><div class="brand"><div class="brand-mark">AC</div><div><b>AI Career Agent</b><small>Job search, under your control</small></div></div><nav class="nav" aria-label="Main">${navHtml}</nav>
   <div class="rail-foot">${foot}</div></aside>
   <div class="rail-shade" data-act="menu" aria-hidden="true"></div>
   <main class="main" id="main"><header class="top" id="top"><button class="icon-btn menu-btn" type="button" data-act="menu" aria-label="Open menu">${icon('menu')}</button><h1>${esc(title)}</h1><span class="sp"></span>
   <a class="icon-btn labeled" href="#help" aria-label="Help: how this site works" title="Help: how this site works">${icon('help')}<span>Help</span></a><a class="icon-btn labeled" href="#chat" aria-label="Ask AI" title="Ask AI: type a request in plain words">${icon('chat')}<span>Ask AI</span></a>${themeSeg()}<button class="icon-btn" type="button" data-act="notifs" aria-label="Notifications${c.unread ? `, ${c.unread} unread` : ''}" aria-expanded="${S.ui.notifOpen ? 'true' : 'false'}">${icon('bell')}${c.unread ? `<span class="dot">${c.unread}</span>` : ''}</button>${S.ui.notifOpen ? notifPanel() : ''}<div class="scroll-prog" aria-hidden="true"><i id="scroll-prog"></i></div></header>
-  <div class="content" id="content" tabindex="-1">${banners()}${view === 'job' ? '<a class="back" href="#jobs">&larr; All jobs</a>' : pageTabs(view)}${PAGE_HELP[view] ? `<p class="page-help">${view === 'config' && S.mode !== 'cloud' ? 'Your data and an optional free AI key.' : PAGE_HELP[view]}</p>` : ''}${body}</div><button class="to-top" type="button" data-act="to-top" id="to-top" aria-label="Back to top" hidden>${icon('arrowUp')}</button></main></div>`;
+  <div class="content" id="content" tabindex="-1">${banners()}${view === 'job' ? '<a class="back" href="#jobs">&larr; All jobs</a>' : pageTabs(view)}${PAGE_HELP[view] ? `<p class="page-help">${PAGE_HELP[view]}</p>` : ''}${body}</div><button class="to-top" type="button" data-act="to-top" id="to-top" aria-label="Back to top" hidden>${icon('arrowUp')}</button></main></div>`;
 }
 const THEMES = [['light', 'Light', 'sun'], ['dark', 'Dark', 'moon'], ['auto', 'Auto', 'auto']];
 function themeSeg() { const cur = Theme.get(); return `<div class="seg" role="group" aria-label="Theme">${THEMES.map(([k, l, ic]) => `<button type="button" data-act="theme" data-theme="${k}" aria-pressed="${cur === k}" title="${k === 'auto' ? 'Auto: follow your device setting' : l + ' theme'}" aria-label="${l} theme">${icon(ic)}</button>`).join('')}</div>`; }
 function banners() {
   const out = [];
-  if (S.mode === 'local') out.push(`<div class="banner info"><span>The cloud database isn’t connected yet, so data is saved in this browser only. Add your Supabase keys to <code>config.js</code> (see the README).</span></div>`);
-  const st = S.server && S.server.status;
-  if (S.mode === 'cloud' && st && st.lastRunAt && (Date.now() - new Date(st.lastRunAt)) > 3 * 3600e3) out.push(`<div class="banner bad"><span>The alert server last ran ${esc(fmtDT(st.lastRunAt))}. Alerts and job discovery are paused. Open GitHub → Actions and re-enable the “Career agent” workflow.</span><span class="sp"></span><a class="btn sm" href="#alerts">Details</a></div>`);
   if (S.mode === 'memory') out.push(`<div class="banner bad"><span>Storage is unavailable in this view, so changes last only until you close the page.</span></div>`);
   if (S.loadNote) out.push(`<div class="banner bad"><span>${esc(S.loadNote)}</span></div>`);
   return out.join('');
 }
-function bellItems() { return [...S.notifs.map(n => ({ ...n, src: 'app' })), ...Object.values(S.alerts || {}).map(a => ({ id: a.id, t: a.t, message: a.title + (a.body ? ' — ' + a.body : ''), jobId: a.jobId, read: !!a.read, src: 'server' }))].sort((a, b) => (b.t || '').localeCompare(a.t || '')); }
+function bellItems() { return S.notifs.map(n => ({ ...n, src: 'app' })).sort((a, b) => (b.t || '').localeCompare(a.t || '')); }
 function notifPanel() {
   const items = bellItems().slice(0, 40);
   return `<div class="notif-panel" role="dialog" aria-label="Notifications"><div class="row between" style="padding:10px 14px;border-bottom:1px solid var(--line)"><b>Notifications</b><button class="btn sm ghost" type="button" data-act="notifs-read">Mark all read</button></div>
-  ${items.length ? items.map(n => `<div class="notif ${n.read ? '' : 'unread'}"><span>${esc(n.message)}</span><span class="tiny muted">${fmtDT(n.t)}${n.src === 'server' ? ' · alert' : ''}${n.jobId && S.jobs[n.jobId] ? ` · <a href="#job-${n.jobId}">Open</a>` : ''}</span></div>`).join('') : '<div class="empty">No notifications yet.</div>'}<div style="padding:10px 14px"><a class="btn sm" href="#alerts">Notification settings</a></div></div>`;
+  ${items.length ? items.map(n => `<div class="notif ${n.read ? '' : 'unread'}"><span>${esc(n.message)}</span><span class="tiny muted">${fmtDT(n.t)}${n.jobId && S.jobs[n.jobId] ? ` · <a href="#job-${n.jobId}">Open</a>` : ''}</span></div>`).join('') : '<div class="empty">No notifications yet.</div>'}</div>`;
 }
 
 /* ============ Shared fragments ============ */
@@ -2633,7 +2566,7 @@ function startCard() {
   <label class="drop big" id="drop" for="resume-file">${icon('upload')}<b>Drag your resume here, or</b><span class="btn primary">Choose a file</span><span class="muted small">A PDF, Word (.docx) or text file</span>${resumeInput}</label>
   <ol class="what-next"><li><b>1</b><span>We read your skills, projects and education.</span></li><li><b>2</b><span>We search real jobs that are open now and show how well you fit each one.</span></li><li><b>3</b><span>We show what to fix in your resume. Nothing is sent to any employer without your approval.</span></li></ol>
   <details class="small"><summary class="muted" style="cursor:pointer">No file? Paste your resume text instead</summary><form novalidate class="stack" data-form="paste-resume" style="margin-top:8px"><textarea name="text" id="paste-resume" aria-label="Resume text" rows="6" placeholder="Paste the full text of your resume here"></textarea><div class="row"><button class="btn primary" type="submit">Use this text</button></div></form></details>
-  <p class="tiny muted">Your resume is private to your account. <a href="#help">How does this site work?</a></p></section>`;
+  <p class="tiny muted">Your resume stays in this browser; it is never uploaded to a server. <a href="#help">How does this site work?</a></p></section>`;
 }
 function youCard() {
   const p = S.profile; const sk = (p.skills || []).filter(s => skillCat(s) !== 'Soft skill').slice(0, 10);
@@ -2757,17 +2690,17 @@ V.resumecheck = () => {
 V.help = () => {
   const faq = [
     ['Is anything sent to employers automatically?', 'No. We prepare everything, then wait. Nothing is sent until you approve it, and you finish by pressing submit on the employer’s own application page.'],
-    ['Who can see my resume?', 'Only you. It is saved in your private account. Other people with an account cannot read your data.'],
+    ['Who can see my resume?', 'Only you. It is saved in this browser on this device and is never uploaded to a server. (If you turn on the optional Gemini AI, the text it works on is sent to Google.)'],
+    ['How do I use it on another device?', 'In Settings, “Download my data” saves a backup file. On the other device, open Settings and choose “Restore from a backup”.', '#config', 'Open Settings'],
     ['Where do the jobs come from?', 'From the career pages that companies publish themselves (Greenhouse, Lever, Ashby and SmartRecruiters) and from remote job feeds. Only roles that are open right now are shown. LinkedIn and Naukri do not allow automatic search, so paste a job from there under “Add more jobs”.'],
     ['I see few or no jobs. Why?', 'We search a set list of companies. Try a wider job title or more cities under “What job I want”, or add more companies under “Add more jobs”.'],
     ['What does the number on a job mean?', 'How well your resume fits that job, out of 100. 70 or more is a strong fit. Open the job to see the reasons: skills, experience, location and pay.'],
     ['My resume is a scan or photo. What now?', 'We can only read text. Upload a Word or text-based PDF file, or paste the text of your resume on the Home page.'],
     ['Do I need an AI key?', 'No. Everything works without one. A free Gemini key (Settings) only adds optional AI-written wording.'],
     ['Can I use this on my phone?', 'Yes. Open the site in your phone browser and choose “Add to Home screen”.'],
-    CLOUD ? ['How do I delete my data or my account?', 'In Settings, “Delete my data” clears your resume, jobs and applications but keeps your account. “Delete account” at the bottom of that page closes your account and erases everything for good. You can download a copy of your data first.', '#config', 'Open Settings']
-      : ['How do I delete my data?', 'In Settings, “Delete my data” clears your resume, jobs and applications from this browser. You can download a copy first.', '#config', 'Open Settings'],
+    ['How do I delete my data?', 'In Settings, “Delete my data” clears your resume, jobs and applications from this browser. You can download a copy first.', '#config', 'Open Settings'],
   ];
-  const map = [['Home', 'Your summary, the search button, your best matches and resume tips.'], ['Find jobs', 'Every job we found, and ways to add more companies or jobs.'], ['Applications', 'Jobs you are applying for, what waits for your OK, interviews and offers.'], ['My profile', 'Your resume, resume tips, your details and the job you want.'], ['Progress', 'Numbers that show how your search is going.'], ['Settings', CLOUD ? 'Your password, your data, alerts, and closing your account.' : 'Your data, alerts and an optional AI key.']];
+  const map = [['Home', 'Your summary, the search button, your best matches and resume tips.'], ['Find jobs', 'Every job we found, and ways to add more companies or jobs.'], ['Applications', 'Jobs you are applying for, what waits for your OK, interviews and offers.'], ['My profile', 'Your resume, resume tips, your details and the job you want.'], ['Progress', 'Numbers that show how your search is going.'], ['Settings', 'Your data, backups and an optional AI key.']];
   const words = [
     ['Match score', 'A number from 0 to 100 showing how well your resume fits a job.'],
     ['Tailored resume', 'A copy of your resume that highlights what one particular job asks for. It uses only facts from your profile.'],
@@ -2809,13 +2742,12 @@ V.preferences = () => {
 
 V.discover = () => {
   const n = S.notify || DEFAULT_NOTIFY(); const p = S.prefs || {}; const boards = boardsFor(n);
-  const hasPrefs = (p.titles || []).length > 0; const st = (S.server && S.server.status) || null; const src = (st && st.sources) || {};
+  const hasPrefs = (p.titles || []).length > 0;
   const links = discoveryLinks(S.prefs); const J = Object.values(S.jobs);
   const jobsFrom = { boards: J.filter(j => ATS_NAME[j.source]).length, remote: J.filter(j => REMOTE_NAME[j.source]).length };
   const remoteOn = Object.keys(REMOTE_NAME).some(k => n.feeds[k] !== false);
-  const live = id => id === 'boards' ? (n.feeds.ats === false ? 'Off' : 'Connected') : id === 'remote' ? (remoteOn ? 'Connected' : 'Off') : id === 'adzuna' ? (/^ok/.test(src.adzuna || '') ? 'Connected' : 'Needs setup') : null;
+  const live = id => id === 'boards' ? (n.feeds.ats === false ? 'Off' : 'Connected') : id === 'remote' ? (remoteOn ? 'Connected' : 'Off') : null;
   const tone = v => v === 'Connected' ? 'good' : v === 'Limited' || v === 'Needs setup' ? 'info' : v === 'Manual' ? 'warn' : '';
-  const stale = st && st.lastRunAt && (Date.now() - new Date(st.lastRunAt)) > 3 * 3600e3;
   return `<section class="card"><div class="card-h"><h2>Companies searched</h2><p>${boards.length} career page${boards.length === 1 ? '' : 's'}</p><span class="sp"></span>${(n.boardsOff || []).length ? `<button class="btn sm" type="button" data-act="boards-restore">Restore ${n.boardsOff.length} removed</button>` : ''}</div>
     ${boards.length ? `<div class="boards">${boards.map(b => `<span class="board"><span>${esc(b.name)}</span><span class="tiny muted">${ATS_NAME[b.ats]}</span><button type="button" class="board-x" data-act="board-remove" data-ats="${b.ats}" data-token="${esc(b.token)}" aria-label="Stop searching ${esc(b.name)}" title="Remove">${icon('x')}</button></span>`).join('')}</div>` : '<p class="muted">No companies selected. Restore the suggested list or add one below.</p>'}
     <form novalidate class="row" data-form="board-add" style="align-items:flex-end"><label class="f" style="flex:2;min-width:220px"><span>Add a company’s careers link</span><input type="text" name="board" id="bd-in" inputmode="url" autocomplete="off" placeholder="https://jobs.lever.co/company"></label><label class="f" style="min-width:160px"><span>System</span><select name="ats" id="bd-ats"><option value="">Detect from the link</option>${Object.entries(ATS_NAME).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label><button class="btn" type="submit">Check and add</button></form>
@@ -2833,8 +2765,7 @@ V.discover = () => {
   <div class="card"><div class="card-h"><h2>Search other sites</h2></div><p class="small muted">${hasPrefs ? 'Ready-made searches from your preferences. Open one, then import the postings you like.' : 'Fill in <a href="#preferences">What job I want</a> to tailor these searches.'}</p>
   <div class="stack">${links.map(l => `<a class="btn" style="justify-content:space-between" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer"><span>${esc(l.label)}</span>${icon('ext')}</a>`).join('')}</div></div></div>
   <details class="card more"><summary><b>Where jobs come from</b> <span class="small muted">· sites that forbid automated access are never scraped or auto-submitted</span></summary>
-  <div class="tbl-wrap" style="margin-top:10px"><table class="tbl"><thead><tr><th>Source</th><th>Status</th><th>How jobs arrive</th><th class="r">Jobs here</th></tr></thead><tbody>${PLATFORMS.map(pl => { const v = live(pl.id) || pl.status; return `<tr><td><b>${esc(pl.name)}</b></td><td><span class="pill ${tone(v)}">${v}</span></td><td class="small">${esc(pl.note)}</td><td class="r num">${pl.id in jobsFrom ? jobsFrom[pl.id] : J.filter(j => j.source === pl.id).length}</td></tr>`; }).join('')}</tbody></table></div>
-  ${CLOUD ? `<p class="small" style="margin-top:12px"><b>Scheduled search:</b> ${st ? (stale ? `last ran ${esc(fmtDT(st.lastRunAt))}, so it is paused.` : `running; last search ${esc(relTime(st.lastDiscoveryAt || st.lastRunAt))}.`) : 'not set up yet.'} The server job repeats this search every 6 hours and alerts you about new matches. <a href="#alerts">Notification and server settings</a></p>` : ''}</details>`;
+  <div class="tbl-wrap" style="margin-top:10px"><table class="tbl"><thead><tr><th>Source</th><th>Status</th><th>How jobs arrive</th><th class="r">Jobs here</th></tr></thead><tbody>${PLATFORMS.map(pl => { const v = live(pl.id) || pl.status; return `<tr><td><b>${esc(pl.name)}</b></td><td><span class="pill ${tone(v)}">${v}</span></td><td class="small">${esc(pl.note)}</td><td class="r num">${pl.id in jobsFrom ? jobsFrom[pl.id] : J.filter(j => j.source === pl.id).length}</td></tr>`; }).join('')}</tbody></table></div></details>`;
 };
 
 V.jobs = () => {
@@ -3061,14 +2992,12 @@ V.activity = () => `<div class="card"><div class="card-h"><h2>Activity</h2><p>Ea
   ${S.logs.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Time</th><th>Agent</th><th>What happened</th><th>Details</th><th>Made by</th></tr></thead><tbody>${S.logs.slice(0, 200).map(l => `<tr><td class="num small" style="white-space:nowrap">${fmtDT(l.t)}</td><td class="small"><b>${esc(l.agent)}</b></td><td class="small">${esc(l.action)}</td><td class="small muted">${esc(l.detail)}</td><td>${engineTag(l.engine)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No activity yet.</p>'}</div>`;
 V.config = () => {
   const s = S.settings; const W = s.weights; const tot = sum(Object.values(W).map(Number));
-  const cloud = S.mode === 'cloud';
   const gem = s.aiKey ? (CAP.sampleOK === false ? '<span class="pill bad">Key rejected</span>' : '<span class="pill good">Key saved</span>') : '<span class="pill">Off</span>';
-  const where = cloud ? 'Stored in your private cloud database, readable only by your account.' : S.mode === 'local' ? 'Stored in this browser only.' : 'Not stored.';
+  const where = S.mode === 'local' ? 'Stored in this browser only, on this device. Nothing is uploaded to a server.' : 'Not stored: this browser does not allow saving.';
   const counts = `${Object.keys(S.jobs).length} jobs, ${Object.keys(S.versions).length} tailored resumes and ${Object.keys(S.resumes).length} uploaded resume(s)`;
-  return `${cloud ? `<div class="card"><div class="card-h"><h2>Account</h2><span class="sp"></span><button class="btn sm" type="button" data-act="signout">Sign out</button></div><p class="small">Signed in as <b>${esc(S.session.user.email)}</b>. You stay signed in on this device until you sign out, or until it goes ${IDLE_DAYS} days without being used.</p><form novalidate class="row" data-form="change-password"><label class="f" style="flex:1;min-width:200px"><span id="lbl-cfg-pw">New password (8+ characters)</span><span class="pw"><input type="password" name="pw" id="cfg-pw" aria-labelledby="lbl-cfg-pw" autocomplete="new-password" minlength="8"><button type="button" class="pw-toggle" aria-label="Show password" title="Show password">Show</button></span></label><button class="btn" type="submit" style="align-self:flex-end">Change password</button></form></div>` : ''}
-  <div class="card"><h2>Your data</h2><p class="small">${where} You have ${counts}.</p>
-  <div class="row"><button class="btn" type="button" data-act="export">Download my data (JSON)</button><button class="btn danger" type="button" data-act="delete-all">Delete my data</button></div>
-  <p class="tiny muted">${cloud ? 'Delete my data clears your resume, jobs and applications but keeps your account, so you can start again.' : 'Delete my data clears your resume, jobs and applications from this browser.'}</p></div>
+  return `  <div class="card"><h2>Your data</h2><p class="small">${where} You have ${counts}.</p>
+  <div class="row"><button class="btn" type="button" data-act="export">Download my data (JSON)</button><label class="btn" for="backup-file">Restore from a backup<input type="file" id="backup-file" class="sr-only" accept=".json,application/json"></label><button class="btn danger" type="button" data-act="delete-all">Delete my data</button></div>
+  <p class="tiny muted">Clearing this browser’s site data erases everything, so download a backup now and then. To move to another device or browser, download your data here and restore it there. Delete my data clears your resume, jobs and applications from this browser.</p></div>
   <details class="card more" id="ai-card" ${s.aiKey ? 'open' : ''}><summary><b>AI assistant (optional)</b> ${gem} <span class="small muted">· everything works without it</span></summary>
   <form novalidate class="stack" data-form="settings-ai" style="margin-top:12px"><p class="small">Add a free Google Gemini key for AI-written resumes, analyses and chat. Without one, the built-in engine does everything. Get a key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>.</p>
   <div class="fgrid"><label class="f"><span>Gemini API key</span><input type="password" name="aiKey" id="cfg-aikey" value="${esc(s.aiKey || '')}" autocomplete="off" placeholder="AIza…"></label><label class="f"><span>Model</span><input type="text" name="aiModel" id="cfg-aimodel" value="${esc(s.aiModel || 'gemini-2.5-flash')}"></label></div>
@@ -3081,11 +3010,7 @@ V.config = () => {
   <details class="card more"><summary><b>How matches are scored</b> <span class="small muted">· advanced</span></summary>
   <form novalidate class="stack" data-form="settings-weights" style="margin-top:10px"><div class="row"><span class="small muted">Weights are normalised if they do not add up to 100.</span><span class="sp"></span><span class="pill ${tot === 100 ? 'good' : 'warn'}" id="w-total">Total ${tot}%</span><button class="btn sm" type="button" data-act="weights-reset">Reset</button><button class="btn sm primary" type="submit">Save and re-score</button></div>
   <div class="stack">${Object.entries(COMP_LABEL).map(([k, l]) => `<label class="comp wrow"><span>${l}</span><input type="range" min="0" max="50" step="1" name="${k}" id="w-${k}" value="${W[k]}" data-act-input="weight"><b class="num" id="wv-${k}" style="text-align:right">${W[k]}%</b></label>`).join('')}</div></form></details>
-  <details class="card more"><summary><b>How your applications are protected</b></summary><ul class="list small" style="margin-top:10px">${['Applications are never submitted without your explicit approval of a locked snapshot.', 'Tailored resumes are checked: skills, employers, dates and years not in your profile are removed.', 'Job descriptions are treated as untrusted text and cannot change the agent’s instructions.', 'CAPTCHAs, logins and platform restrictions are never bypassed; LinkedIn is not scraped.', 'An application is marked Applied only after you record a confirmation or reference number.', 'Rejections are recorded only from a recruiter response or another reliable source.'].map(t => `<li><span class="tick">${icon('check')}</span><span>${t}</span></li>`).join('')}</ul></details>
-  ${cloud ? `<section class="card danger-zone" aria-labelledby="dz-title"><h2 id="dz-title">Delete account</h2><p class="small">Closes your account for good and erases everything in it. You cannot undo this, and we cannot recover it afterwards.</p>
-  <ul class="plain small"><li>Your resume, profile and job choices</li><li>Every job, tailored resume and application</li><li>Your alert settings and activity history</li></ul>
-  <p class="small muted">You will be signed out on every device. You can sign up again later with the same email, but the new account starts empty.</p>
-  <div class="row"><button class="btn danger" type="button" data-act="delete-account">Delete my account…</button></div></section>` : ''}`;
+  <details class="card more"><summary><b>How your applications are protected</b></summary><ul class="list small" style="margin-top:10px">${['Applications are never submitted without your explicit approval of a locked snapshot.', 'Tailored resumes are checked: skills, employers, dates and years not in your profile are removed.', 'Job descriptions are treated as untrusted text and cannot change the agent’s instructions.', 'CAPTCHAs, logins and platform restrictions are never bypassed; LinkedIn is not scraped.', 'An application is marked Applied only after you record a confirmation or reference number.', 'Rejections are recorded only from a recruiter response or another reliable source.'].map(t => `<li><span class="tick">${icon('check')}</span><span>${t}</span></li>`).join('')}</ul></details>`;
 };
 /* ============ Render ============ */
 let _lastView = null;
@@ -3432,7 +3357,7 @@ const ACT = {};
 ACT.menu = () => $('#rail').classList.toggle('open');
 ACT.theme = el => { const t = el.dataset.theme; S.settings.theme = t; lsSet('aca:theme', t); Theme.apply(t); save.settings(); render(); };
 ACT.notifs = () => { S.ui.notifOpen = !S.ui.notifOpen; render(); };
-ACT['notifs-read'] = () => { S.notifs.forEach(n => n.read = true); save.notifs(); Object.values(S.alerts || {}).filter(a => !a.read).forEach(a => { a.read = true; save.alert(a); }); S.ui.notifOpen = false; render(); };
+ACT['notifs-read'] = () => { S.notifs.forEach(n => n.read = true); save.notifs(); S.ui.notifOpen = false; render(); };
 ACT['modal-bg'] = () => { if (!$('.overlay-busy')) closeModal(false); };
 ACT['dlg-yes'] = () => { const i = $('#dlg-input'); closeModal(i ? i.value : true); };
 ACT['dlg-no'] = () => closeModal(false);
@@ -3614,19 +3539,42 @@ ACT['report-copy'] = el => copyText(S.reports.find(x => x.id === el.dataset.id).
 ACT['tracker-mode'] = el => { S.ui.trackerMode = el.dataset.mode; render(); };
 ACT['weights-reset'] = () => { S.settings.weights = { ...DEFAULT_WEIGHTS }; save.settings(); rescoreAll(); toast('Weights reset to 30/20/10/15/10/10/5.'); render(); };
 ACT.export = async () => {
-  await Store.sync();   // the freshest copy, including whatever the server job added since you last looked
-  const alertSettings = S.notify ? { ...S.notify, pushSubs: (S.notify.pushSubs || []).map(p => ({ label: p.label, addedAt: p.at })) } : null;   // device keys are of no use to you, so they stay out
   const data = {
-    exportedAt: nowISO(), account: (S.session && S.session.user.email) || null, profile: S.profile, preferences: S.prefs,
-    settings: { ...S.settings, aiKey: S.settings.aiKey ? '(saved on the site, not included in this file)' : '' }, alertSettings,
+    app: 'ai-career-agent', exportedAt: nowISO(), profile: S.profile, preferences: S.prefs,
+    settings: { ...S.settings, aiKey: S.settings.aiKey ? '(saved on the site, not included in this file)' : '' }, sourceSettings: S.notify,
     jobs: Object.values(S.jobs), resumeVersions: Object.values(S.versions), originalResumes: Object.values(S.resumes),
-    activity: S.logs, reports: S.reports, chat: S.chat, notifications: S.notifs, serverAlerts: Object.values(S.alerts || {}),
+    activity: S.logs, reports: S.reports, chat: S.chat, notifications: S.notifs,
     lastSearch: (S.meta && S.meta.search) || null, offerAnalysis: (S.meta && S.meta.offerAnalysis) || null,
   };
   await offerDownload(`ai-career-agent-export-${nowISO().slice(0, 10)}.json`, JSON.stringify(data, null, 2));
 };
+/** Restore a file made by "Download my data". It replaces what this browser holds; the AI key saved here is kept. */
+async function restoreBackup(file) {
+  let d;
+  try { d = JSON.parse(await file.text()); } catch (e) { return toast('That file is not a backup from this site (it is not valid JSON).', 'bad'); }
+  if (!d || typeof d !== 'object' || !('exportedAt' in d) || !Array.isArray(d.jobs)) return toast('That file is not a backup from this site. Use a file saved with “Download my data”.', 'bad');
+  if (S.mode !== 'local') return toast('This browser does not allow saving, so the backup cannot be restored here.', 'bad');
+  const has = Object.keys(S.jobs).length || S.profile;
+  const ok = await confirmDialog({ title: 'Restore this backup?', body: `<p>The backup from <b>${esc(fmtDT(d.exportedAt))}</b> has ${(d.jobs || []).length} jobs and ${(d.originalResumes || []).length} resume(s).</p>${has ? '<p>It <b>replaces</b> everything in this browser now. Download your current data first if you might need it.</p>' : ''}`, ok: 'Restore backup', cancel: 'Cancel', danger: !!has });
+  if (!ok) return;
+  const byId = list => Object.fromEntries((Array.isArray(list) ? list : []).filter(x => x && x.id).map(x => [x.id, x]));
+  const aiKey = S.settings.aiKey;
+  await Store.deleteAll();
+  const settings = Object.assign({}, d.settings || {}, { aiKey }); if (S.settings.theme) settings.theme = S.settings.theme;
+  Store.apply({
+    profile: d.profile || null, prefs: d.preferences || null, settings, notify: d.sourceSettings || d.alertSettings || null,
+    meta: { ...(d.lastSearch ? { search: d.lastSearch } : {}), ...(d.offerAnalysis ? { offerAnalysis: d.offerAnalysis } : {}) },
+    logs: { items: d.activity || [] }, notifs: { items: d.notifications || [] }, chat: { items: d.chat || [] }, reports: { items: d.reports || [] },
+    jobs: byId(d.jobs), versions: byId(d.resumeVersions), resumes: byId(d.originalResumes),
+  });
+  ['profile', 'prefs', 'settings', 'meta', 'logs', 'notifs', 'chat', 'reports'].forEach(k => save[k]());
+  if (S.notify) save.notify();
+  Object.values(S.jobs).forEach(j => Store.put('jobs/' + j.id, j)); Object.values(S.versions).forEach(save.version); Object.values(S.resumes).forEach(save.resume);
+  logAgent('Data', 'Restored a backup', `from ${d.exportedAt}`);
+  toast(`Backup restored: ${Object.keys(S.jobs).length} jobs.`); go('dashboard'); render();
+}
 ACT['delete-all'] = async () => {
-  const v = await confirmDialog({ title: 'Delete all your data?', body: `<p>Your profile, original resumes, every job, tailored resume, application, analysis, chat and activity entry are permanently deleted. This cannot be undone.</p>${S.mode === 'cloud' ? '<p class="small muted">Your account stays, so you can start again with a new resume.</p>' : ''}`, ok: 'Delete my data', cancel: 'Keep my data', danger: true, input: { label: 'To confirm, type DELETE', placeholder: 'DELETE', match: 'DELETE' } });
+  const v = await confirmDialog({ title: 'Delete all your data?', body: `<p>Your profile, original resumes, every job, tailored resume, application, analysis, chat and activity entry are permanently deleted. This cannot be undone.</p>`, ok: 'Delete my data', cancel: 'Keep my data', danger: true, input: { label: 'To confirm, type DELETE', placeholder: 'DELETE', match: 'DELETE' } });
   if (String(v).trim().toUpperCase() !== 'DELETE') return;
   try { await Store.deleteAll(); } catch (e) { return toast('Delete failed: ' + (e.message || e), 'bad'); }
   const th = S.settings.theme; Store.apply({}); S.settings.theme = th; toast('All your data was deleted.'); go('dashboard');
@@ -3743,6 +3691,7 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
   if (e.target.id === 'resume-file' && e.target.files && e.target.files[0]) { const file = e.target.files[0]; e.target.value = ''; handleResumeFile(file); }
+  if (e.target.id === 'backup-file' && e.target.files && e.target.files[0]) { const file = e.target.files[0]; e.target.value = ''; restoreBackup(file); }
   if (e.target.id === 'st-to') { const v = e.target.value; const s = (id, on) => { const el = $(id); if (el) el.hidden = !on; }; s('#st-iv', v === 'InterviewScheduled'); s('#st-rej', v === 'EmployerRejected'); s('#st-offer', v === 'OfferReceived'); }
 });
 document.addEventListener('dragover', e => { const d = e.target.closest && e.target.closest('#drop'); if (d) { e.preventDefault(); d.classList.add('over'); } });
@@ -3817,237 +3766,26 @@ const Motion = {
   },
 };
 addEventListener('resize', () => Motion.paint(), { passive: true });
-/* ============ Self-hosted site: auth, notifications, push, sync ============ */
+/* ============ Site set-up: job sources, loading saved data, offline support ============ */
 Object.assign(SOURCE_NAME, { adzuna: 'Adzuna', remotive: 'Remotive', greenhouse: 'Greenhouse', lever: 'Lever' });
 // Tests and local development point the job feeds at a mock; the live site uses the public APIs.
 Object.assign(FEED_API, CONFIG.FEED_API || {});
 if (Array.isArray(CONFIG.BOARDS)) BOARD_DIRECTORY.splice(0, BOARD_DIRECTORY.length, ...CONFIG.BOARDS);
 
-/* ---------- Auth screens ---------- */
-const AUTH_TITLES = { signin: 'Sign in', signup: 'Create your account', magic: 'Email me a sign-in link', reset: 'Reset your password', newpass: 'Choose a new password' };
-V.auth = () => {
-  const a = S.ui.auth; const m = a.mode;
-  const field = (n, l, t, ac) => t === 'password'
-    ? `<label class="f"><span id="lbl-${n}">${l}</span><span class="pw"><input type="password" name="${n}" id="auth-${n}" aria-labelledby="lbl-${n}" autocomplete="${ac}"><button type="button" class="pw-toggle" aria-label="Show password" title="Show password">Show</button></span></label>`
-    : `<label class="f"><span>${l}</span><input type="${t}" name="${n}" id="auth-${n}" autocomplete="${ac}" ${n === 'email' ? `value="${esc(a.email || '')}"` : ''}></label>`;
-  const story = [
-    ['Upload your resume', 'A PDF or Word file. We read it for you, so there is nothing to type.'],
-    ['We find jobs for you', `We pick the job titles that fit you and search ${BOARD_DIRECTORY.length} company career pages and remote job feeds. Only jobs that are open right now are kept.`],
-    ['See how well you fit', 'Every job gets a score out of 100 with simple reasons: skills, experience, city and pay.'],
-    ['Improve and apply', 'We show what to fix in your resume and tailor it for each job. Nothing is sent to an employer until you say yes.'],
-  ];
-  return `<div class="landing"><header class="landing-top"><div class="brand" style="padding:0"><div class="brand-mark">AC</div><div><b>${esc(CONFIG.APP_NAME)}</b><small>Job search, under your control</small></div></div>${themeSeg()}</header>
-  <div class="landing-grid">
-  <section class="landing-story"><h1>Upload your resume. We find jobs that fit it.</h1>
-  <p class="lede">Free and private. It takes about a minute. We find open jobs, show how well each one fits you, and tell you how to improve your resume. Nothing is sent to an employer without your approval.</p>
-  <ol class="pipe" id="pipe">${story.map(([t, d], i) => `<li class="pipe-step"><span class="pipe-n" aria-hidden="true">${i + 1}</span><div><h2>${t}</h2><p>${d}</p></div></li>`).join('')}</ol></section>
-  <aside class="auth-card" aria-label="Your account">${['signin', 'signup'].includes(m) ? `<div class="auth-switch" role="group" aria-label="Sign in or create an account"><a href="#" data-act="auth-mode" data-mode="signin" class="${m === 'signin' ? 'on' : ''}" ${m === 'signin' ? 'aria-current="true"' : ''}>I have an account</a><a href="#" data-act="auth-mode" data-mode="signup" class="${m === 'signup' ? 'on' : ''}" ${m === 'signup' ? 'aria-current="true"' : ''}>I’m new here</a></div>` : ''}<h2 class="auth-title">${AUTH_TITLES[m]}</h2>
-  ${a.err ? `<div class="banner bad" role="alert"><span>${esc(a.err)}</span></div>` : ''}${a.msg ? `<div class="banner info" role="status"><span>${esc(a.msg)}</span></div>` : ''}
-  <form novalidate class="stack" data-form="auth" data-mode="${m}">
-    ${m !== 'newpass' ? field('email', 'Email', 'email', 'email') : ''}
-    ${['signin', 'signup', 'newpass'].includes(m) ? field('password', m === 'signin' ? 'Password' : 'Password (8+ characters)', 'password', m === 'signin' ? 'current-password' : 'new-password') : ''}
-    <button class="btn primary" type="submit" style="justify-content:center">${{ signin: 'Sign in', signup: 'Create account', magic: 'Send link', reset: 'Send reset link', newpass: 'Save password' }[m]}</button>
-  </form>
-  <div class="stack small">${m === 'signin' ? `<a href="#" data-act="auth-mode" data-mode="magic">Sign in with an email link instead</a><a href="#" data-act="auth-mode" data-mode="reset">Forgot password?</a>` : m === 'signup' ? '<span class="muted">Use any email and a password of 8 or more characters. We email you one link to confirm your address, then you can sign in.</span>' : `<a href="#" data-act="auth-mode" data-mode="signin">Back to sign in</a>`}</div>
-  <p class="tiny muted">You stay signed in on this device until you sign out, or until it goes ${IDLE_DAYS} days without being used. Your data is private: only your account can read it.</p></aside>
-  </div></div>`;
-};
-function authErr(e) {
-  const m = String((e && e.message) || e || '');
-  if (/invalid login/i.test(m)) return 'Email or password is wrong.';
-  if (/not confirmed/i.test(m)) return 'Confirm your email first: open the link we sent you, then sign in.';
-  if (/already registered|already exists/i.test(m)) return 'An account with this email already exists. Sign in instead.';
-  if (/rate limit|security purposes/i.test(m)) return 'Too many emails sent. Wait a minute and try again.';
-  if (/signups not allowed|signup is disabled/i.test(m)) return 'New sign-ups are turned off for this site.';
-  if (/fetch|network/i.test(m)) return 'Can’t reach the server. Check your connection, or the Supabase project may be paused (restore it in the Supabase dashboard).';
-  return m || 'Something went wrong.';
-}
-function goAuth(mode = 'signin') { S.mode = 'auth'; S.ui.auth = { mode, msg: '', err: '', email: (S.ui.auth && S.ui.auth.email) || '' }; render(); }
-FORM.auth = async f => {
-  const m = f.dataset.mode; const email = String((f.email && f.email.value) || '').trim(); const pw = String((f.password && f.password.value) || '');
-  S.ui.auth.email = email; S.ui.auth.err = ''; S.ui.auth.msg = '';
-  const need = (c, msg) => { if (!c) { S.ui.auth.err = msg; render(); throw { code: 'cancelled' }; } };
-  if (m !== 'newpass') need(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email), 'Enter a valid email address.');
-  if (['signup', 'newpass'].includes(m)) need(pw.length >= 8, 'Use at least 8 characters for the password.');
-  if (m === 'signin') need(pw, 'Enter your password.');
-  let r;
-  if (m === 'signin') r = await CAP.sb.auth.signInWithPassword({ email, password: pw });
-  if (m === 'signup') r = await CAP.sb.auth.signUp({ email, password: pw, options: { emailRedirectTo: SITE_URL } });
-  if (m === 'magic') r = await CAP.sb.auth.signInWithOtp({ email, options: { emailRedirectTo: SITE_URL, shouldCreateUser: false } });
-  if (m === 'reset') r = await CAP.sb.auth.resetPasswordForEmail(email, { redirectTo: SITE_URL });
-  if (m === 'newpass') r = await CAP.sb.auth.updateUser({ password: pw });
-  if (r.error) { S.ui.auth.err = authErr(r.error); return render(); }
-  if (m === 'signup') lsSet(SEEN_KEY, '1');
-  if (m === 'signup' && !(r.data && r.data.session)) { S.ui.auth = { mode: 'signin', email, err: '', msg: 'Check your inbox and open the confirmation link, then sign in here.' }; return render(); }
-  if (m === 'magic') { S.ui.auth.msg = 'Check your inbox for the sign-in link.'; return render(); }
-  if (m === 'reset') { S.ui.auth.msg = 'If that email has an account, a reset link is on its way.'; return render(); }
-  const { data } = await CAP.sb.auth.getSession();
-  if (data.session) { if (m === 'newpass') toast('Password updated.'); await afterLogin(data.session); }
-};
-FORM['change-password'] = async f => { const pw = f.pw.value; if (pw.length < 8) return toast('Use at least 8 characters.', 'bad'); const { error } = await CAP.sb.auth.updateUser({ password: pw }); if (error) return toast(authErr(error), 'bad'); f.reset(); toast('Password changed.'); };
-ACT['auth-mode'] = (el, e) => { e.preventDefault(); S.ui.auth = { mode: el.dataset.mode, msg: '', err: '', email: S.ui.auth.email }; render(); };
-ACT['goto-auth'] = () => goAuth();
-ACT.signout = async () => {
-  if (Store.pending()) { toast('Saving your last changes…'); for (let i = 0; i < 20 && Store.pending(); i++) await sleep(200); }
-  await CAP.sb.auth.signOut(); Idle.reset(); S.session = null; S.uid = null; Store.apply({}); Store.lastSync = null; S.realMode = 'signedout'; goAuth();
-};
+const relTime = iso => { if (!iso) return 'never'; const m = Math.round((Date.now() - new Date(iso)) / 60000); if (m < 1) return 'just now'; if (m < 60) return m + ' min ago'; const h = Math.round(m / 60); if (h < 48) return h + ' h ago'; return Math.round(h / 24) + ' days ago'; };
 
-/* ---------- Delete account ----------
-   The database function public.delete_my_account() (supabase/schema.sql) removes the login and, by cascade, every row the
-   account owns. Saving is switched off while it runs so no late write fails. Only a reply that proves the function never ran
-   (function missing, sign-in expired) is reported as "nothing was deleted"; after a lost reply the auth server is asked. */
-const DELETE_WORD = 'DELETE';
-/** This app's own sign-in keys in localStorage. Other apps on the same site address may keep theirs there too: leave those alone. */
-function ownTokenKeys() { try { const ref = new URL(CONFIG.SUPABASE_URL).hostname.split('.')[0]; return lsKeys().filter(k => k === `sb-${ref}-auth-token` || k === `sb-${ref}-auth-token-code-verifier`); } catch (e) { return []; } }
-const rejectedBeforeRunning = (e, status) => ['PGRST202', 'PGRST301', 'PGRST303', '42501', '28000'].includes(e && e.code) || status === 401 || status === 404 || /could not find the function|JWT expired|schema cache/i.test(String((e && e.message) || ''));
-function deleteAccountError(e, status, stillThere) {
-  const m = String((e && (e.message || e.code)) || e || ''), c = e && e.code;
-  if (c === 'PGRST202' || status === 404 || /could not find the function|schema cache/i.test(m)) return 'Deleting accounts is not switched on in this site’s database yet, so nothing was deleted. Whoever runs the site needs to run the latest supabase/schema.sql once (README, step 2).';
-  if (c === 'PGRST301' || c === 'PGRST303' || status === 401 || /JWT|expired|invalid token/i.test(m)) return 'Your sign-in has expired, so nothing was deleted. Sign out, sign in again, then try once more.';
-  if (c === '42501') return 'This account is not allowed to delete itself, so nothing was deleted. Whoever runs the site should run the latest supabase/schema.sql.';
-  if (stillThere === true && !(e && e.code === 'timeout')) return 'The server did not answer properly, but your account is still there, so nothing was deleted. Try again in a moment.';
-  return 'We could not confirm the result. If you can no longer sign in, the account was deleted. It is safe to try again.';
-}
-/** After a reply we could not use: does the auth server still know this sign-in? true = yes, false = it says the account does not exist, null = could not tell (every other kind of refusal included). */
-async function accountStillExists() {
-  try {
-    const { data, error } = await withTimeout(CAP.sb.auth.getUser(), 12000);
-    if (data && data.user) return true;
-    if (error && (error.code === 'user_not_found' || /does not exist/i.test(String(error.message || '')))) return false;
-  } catch (e) { }
-  return null;
-}
-/** Forget the account on this device and show the sign-up page with a message. Every step runs even if another fails or hangs; nothing here throws. */
-async function forgetAccount(message) {
-  S.mode = 'auth';   // first, so the sign-out event below does not redraw the page without our message
-  Store.frozen = true;
-  if ($('#modal-root').innerHTML) closeModal(false);   // a dialog left open would sit on top of the page below
-  const step = async f => { try { await f(); } catch (e) { console.warn('clean-up step failed', e); } };
-  await step(() => withTimeout((async () => { const sub = await Push.current(); if (sub) await sub.unsubscribe(); })(), 5000));
-  await step(() => { Idle.reset(); return endLocalSession(); });
-  await step(() => { [...ownTokenKeys(), ...lsKeys().filter(k => k.startsWith('aca:') && k !== 'aca:theme')].forEach(lsDel); });   // keeps only the light/dark choice
-  S.session = null; S.uid = null; S.realMode = 'signedout'; Store.apply({}); Store.lastSync = null; Store.w = {}; Store.frozen = false;
-  S.ui = { tab: {}, filter: { minScore: 0, status: 'open', q: '', sort: 'score' }, notifOpen: false, draft: null, prefDraft: null, auth: { mode: 'signup', msg: message, err: '', email: '' } };
-  history.replaceState(null, '', location.pathname + location.search);
-  render();
-}
-async function deleteAccount() {
-  if (S.mode !== 'cloud' || !CAP.sb) throw new Error('You are not signed in.');
-  for (let i = 0; i < 25 && Store.pending(); i++) await sleep(200);   // let the last saves finish first
-  // The sign-in is shared by every tab of this browser: right before the call, make sure it still belongs to the account the dialog named.
-  const cur = await CAP.sb.auth.getSession();
-  if (cur.error) throw new Error('Could not check your sign-in. Check your connection and try again.');
-  if (!cur.data.session) throw new Error('You are signed out in another tab. Reload this page and sign in again.');
-  if (cur.data.session.user.id !== S.uid) throw new Error('You are signed in as a different account now. Reload the page, then try again.');
-  Store.frozen = true;   // changes made from here on are kept and sent by thaw() if the deletion fails
-  let r; try { r = await withTimeout(CAP.sb.rpc('delete_my_account'), 25000); } catch (e) { r = { error: e }; }
-  if (S.mode !== 'cloud') return;   // a refused save already signed this account out while we waited: that page is showing
-  if (r.error) {
-    // Only some replies prove the function never ran. After a lost reply or a server error, ask the auth server whether the account is still there.
-    const stillThere = rejectedBeforeRunning(r.error, r.status) ? true : await accountStillExists();
-    if (S.mode !== 'cloud') return;
-    if (stillThere !== false) { Store.thaw(); throw new Error(deleteAccountError(r.error, r.status, stillThere)); }
-  }
-  await forgetAccount('Your account and everything saved in it have been deleted.');
-}
-/** The database refused a save because this account no longer exists (it was deleted, probably on another device). */
-let _gone = false;
-async function accountGone() {
-  if (_gone || S.mode !== 'cloud') return; _gone = true;
-  try { await forgetAccount('This account was deleted, so you have been signed out here too.'); } finally { _gone = false; }
-}
-ACT['delete-account'] = () => {
-  if (S.mode !== 'cloud') return;
-  const n = o => Object.keys(o || {}).length, many = (k, w) => `${k} ${w}${k === 1 ? '' : 's'}`;
-  openModal(`<form novalidate class="stack" data-form="delete-account" style="gap:14px"><h2>Delete your account?</h2>
-    <p>This permanently deletes <b>${esc((S.session && S.session.user.email) || 'your account')}</b> and everything saved in it:</p>
-    <ul class="plain small"><li>Your resume, profile and job choices</li><li>${many(n(S.jobs), 'job')} and ${many(n(S.versions), 'tailored resume')}</li><li>Your alert settings, connected devices and activity history</li></ul>
-    <p class="small"><b>This cannot be undone.</b> You will be signed out on every device. If you might want your data later, download a copy first.</p>
-    <div class="row"><button class="btn sm" type="button" data-act="export">${icon('dl')}Download my data</button></div>
-    <p class="tiny muted">Backups and system logs may keep a copy for a short time, and messages already sent to your email or Telegram stay where they are.</p>
-    <label class="f"><span>To confirm, type <b>${DELETE_WORD}</b></span><input type="text" name="confirm" id="del-confirm" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="del-err"></label>
-    <div class="banner bad" role="alert" id="del-err" hidden></div>
-    <div class="row" style="justify-content:flex-end"><button class="btn" type="button" data-act="dlg-no">Keep my account</button><button class="btn danger solid" type="submit" id="del-go" disabled>Delete my account</button></div></form>`);
-};
-FORM['delete-account'] = async f => {
-  const ok = () => String(f.confirm.value || '').trim().toUpperCase() === DELETE_WORD, sync = () => { const g = $('#del-go'); if (g) g.disabled = !ok(); };
-  if (!ok()) return sync();
-  const err = $('#del-err'); err.hidden = true;
-  f.inert = true;   // nothing in the dialog can be used, or dismissed, while the deletion runs
-  try { await Busy.local('Deleting your account…', deleteAccount); }
-  catch (e) {
-    f.inert = false; const msg = (e && e.message) || 'The account could not be deleted. Try again.';
-    if (err.isConnected) { err.textContent = msg; err.hidden = false; } else toast(msg, 'bad');   // the dialog is gone: still say what happened
-    return sync();
-  }
-  closeModal();
-};
-document.addEventListener('input', e => { if (e.target.id === 'del-confirm') { const g = $('#del-go'); if (g) g.disabled = e.target.value.trim().toUpperCase() !== DELETE_WORD; } });
-document.addEventListener('click', e => {   // show / hide the password while typing it
-  const b = e.target.closest && e.target.closest('.pw-toggle'); const i = b && b.parentElement.querySelector('input'); if (!i) return;
-  const show = i.type === 'password', label = show ? 'Hide password' : 'Show password'; i.type = show ? 'text' : 'password'; b.textContent = show ? 'Hide' : 'Show'; b.title = label; b.setAttribute('aria-label', label);
-});
-
-/* ---------- Staying signed in ----------
-   Supabase keeps the session in this browser and refreshes it automatically, so a sign-in survives
-   reloads, closed tabs and restarts. It ends only when you sign out, or after 30 days with no activity
-   on this device. Opening the site, clicking, typing and scrolling all count as activity. */
-const IDLE_DAYS = 30, IDLE_MS = IDLE_DAYS * 24 * 3600e3, IDLE_KEY = 'aca:lastActive';
-const SEEN_KEY = 'aca:seen';   // set once someone has signed in or signed up on this browser; until then the sign-in page opens on "Create your account"
-const IDLE_MSG = `You were signed out because this device had no activity for ${IDLE_DAYS} days. Sign in again to continue.`;
-const storedSession = () => lsKeys().some(k => /^sb-.+-auth-token$/.test(k));
-const Idle = {
-  _w: 0, // when this tab last wrote the timestamp, so ordinary clicks don't touch storage every time
-  last() { const v = Number(lsGet(IDLE_KEY)); return v > 0 ? v : 0; },
-  expired() { const l = this.last(); return l > 0 && Date.now() - l > IDLE_MS; },
-  // fresh = a sign-in just happened, so record it without the expiry check
-  touch(fresh = false) {
-    if (!S.session) return;
-    const now = Date.now();
-    if (!fresh) { if (now - this._w < 60e3) return; if (this.expired()) return idleSignOut(); }
-    this._w = now; lsSet(IDLE_KEY, String(now));
-  },
-  check() { if (S.session && this.expired()) idleSignOut(); },
-  reset() { this._w = 0; lsDel(IDLE_KEY); },
-};
-// Ends this device's session only; other signed-in devices keep theirs.
-async function endLocalSession() {
-  try { const r = await withTimeout(CAP.sb.auth.signOut({ scope: 'local' }), 10000); if (r && r.error) throw r.error; }
-  catch (e) { console.warn('local sign-out', e); ownTokenKeys().forEach(lsDel); }
-}
-let _idleOut = false;
-async function idleSignOut() {
-  if (_idleOut || !CAP.sb) return; _idleOut = true;
-  try {
-    Idle.reset();
-    S.session = null; S.uid = null; Store.apply({}); Store.lastSync = null; S.realMode = 'signedout';
-    S.mode = 'auth'; S.ui.auth = { mode: 'signin', msg: IDLE_MSG, err: '', email: '' }; render();
-    await endLocalSession();
-  } finally { _idleOut = false; }
-}
-
-let _entering = false;
-async function afterLogin(session) {
-  if (_entering) return; _entering = true;
-  try {
-    S.session = session; S.uid = session.user.id; S.realMode = 'cloud'; S.mode = 'loading'; Idle.touch(true); lsSet(SEEN_KEY, '1'); render();
-    await loadAndEnter();
-  } finally { _entering = false; }
-}
 async function loadAndEnter() {
   let target = {};
   try { target = await Store.load(); }
   catch (e) {
     console.warn('load failed', e);
-    S.loadError = 'Your saved data could not be loaded (' + authErr(e) + ')'; S.mode = 'error'; return render();
+    S.loadError = 'Your saved data could not be loaded (' + String((e && e.message) || e) + ')'; S.mode = 'error'; return render();
   }
   S.loadError = ''; S.loadNote = '';
   Store.apply(target);
   if (S.settings.theme) { lsSet('aca:theme', S.settings.theme); Theme.apply(S.settings.theme); } else { const lt = lsGet('aca:theme'); if (lt) S.settings.theme = lt; }
   S.mode = S.realMode;
-  if (S.mode === 'cloud' && !S.notify) { S.notify = DEFAULT_NOTIFY(); S.notify.email = (S.session && S.session.user.email) || ''; save.notify(); }
   const purged = purgeSampleData();
-  pruneDeadPush();
   for (const j of Object.values(S.jobs)) {
     if (j.stage === 'Approved') await invalidateIfChanged(j, 'the approval expired');
     if (S.mode === 'local') ((j.app && j.app.interviews) || []).forEach(iv => { const h = (new Date(iv.at) - Date.now()) / 3600e3; if (h > 0 && h < 72 && !iv.notified) { iv.notified = true; notify('interview', `${j.company}: ${iv.type || 'interview'} on ${fmtDT(iv.at)}`, j.id); save.job(j); } });
@@ -4057,147 +3795,18 @@ async function loadAndEnter() {
 }
 ACT['retry-load'] = async () => { S.mode = 'loading'; render(); await loadAndEnter(); };
 
-/* ---------- Browser push ---------- */
-function pruneDeadPush() { const dead = ((S.server && S.server.links) || {}).deadPush || []; if (S.mode !== 'cloud' || !S.notify || !dead.length) return; const before = (S.notify.pushSubs || []).length; S.notify.pushSubs = (S.notify.pushSubs || []).filter(p => !dead.includes(p.endpoint)); if (S.notify.pushSubs.length !== before) save.notify(); }
-const b64uToBytes = s => { const p = '='.repeat((4 - s.length % 4) % 4); const b = atob((s + p).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(b, c => c.charCodeAt(0)); };
-function deviceLabel() { const u = navigator.userAgent; const os = /Android/.test(u) ? 'Android' : /iPhone|iPad/.test(u) ? 'iPhone/iPad' : /Mac/.test(u) ? 'Mac' : /Windows/.test(u) ? 'Windows' : /Linux/.test(u) ? 'Linux' : 'Device'; const br = /Edg\//.test(u) ? 'Edge' : /Firefox\//.test(u) ? 'Firefox' : /Chrome\//.test(u) ? 'Chrome' : /Safari\//.test(u) ? 'Safari' : 'Browser'; return `${br} on ${os}`; }
-const Push = {
-  supported() { return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && location.protocol !== 'file:'; },
-  async current() { try { if (!this.supported()) return null; const r = await navigator.serviceWorker.getRegistration(); return r ? await r.pushManager.getSubscription() : null; } catch (e) { return null; } },
-  async enable() {
-    if (!CONFIG.VAPID_PUBLIC_KEY) throw new Error('Browser alerts are not set up on this site yet. (Site owner: add VAPID_PUBLIC_KEY to config.js, README step 6.)');
-    if (!this.supported()) throw new Error(/iPhone|iPad/.test(navigator.userAgent) ? 'On iPhone, add this site to your Home Screen (Share → Add to Home Screen) and open it from there to enable notifications.' : 'This browser does not support push notifications.');
-    const perm = await Notification.requestPermission();
-    if (perm !== 'granted') throw new Error('Notifications are blocked for this site. Allow them in your browser’s site settings, then try again.');
-    const reg = await withTimeout(navigator.serviceWorker.ready, 10000);
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(CONFIG.VAPID_PUBLIC_KEY) });
-    const j = sub.toJSON();
-    S.notify.pushSubs = (S.notify.pushSubs || []).filter(x => x.endpoint !== j.endpoint).concat([{ endpoint: j.endpoint, keys: j.keys, label: deviceLabel(), at: nowISO() }]);
-    S.notify.pushOn = true; save.notify();
-    try { reg.showNotification(CONFIG.APP_NAME, { body: 'Notifications are on for this device.', icon: 'icons/icon-192.png', badge: 'icons/badge-72.png', tag: 'aca-enabled' }); } catch (e) { }
-  },
-  async disable() { const sub = await this.current(); if (sub) { S.notify.pushSubs = (S.notify.pushSubs || []).filter(x => x.endpoint !== sub.endpoint); try { await sub.unsubscribe(); } catch (e) { } save.notify(); } },
-};
 function registerSW() { if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(e => console.warn('service worker', e)); }
-
-/* ---------- Notifications page ---------- */
-const relTime = iso => { if (!iso) return 'never'; const m = Math.round((Date.now() - new Date(iso)) / 60000); if (m < 1) return 'just now'; if (m < 60) return m + ' min ago'; const h = Math.round(m / 60); if (h < 48) return h + ' h ago'; return Math.round(h / 24) + ' days ago'; };
-const statusPill = v => { const s = String(v || 'unknown'); return `<span class="pill ${/^(ok|configured|active)/.test(s) ? 'good' : /^(missing|not configured|off|disabled)/.test(s) ? '' : /^error/.test(s) ? 'bad' : 'warn'}">${esc(s.length > 40 ? s.slice(0, 40) + '…' : s)}</span>`; };
-function feedQueries() { const p = S.prefs || {}; const titles = (p.titles || []).filter(t => !/^junior /i.test(t)).slice(0, 2); const cities = (p.locations || []).filter(l => l !== 'Remote').slice(0, 2); const out = []; titles.forEach(t => (cities.length ? cities : ['India']).forEach(c => out.push(`${t} · ${c}`))); return out.slice(0, 3); }
-V.alerts = () => {
-  if (CLOUD && S.mode !== 'cloud') return `<div class="card">${emptyState('Sign in to set up notifications', 'Alerts are sent by your scheduled server job to the account you sign in with.', CLOUD ? '<button class="btn primary" type="button" data-act="goto-auth">Sign in</button>' : '')}</div>`;
-  if (!CLOUD) return `<div class="card">${emptyState('Connect the cloud database first', 'Email, Telegram and push alerts need the Supabase database and the scheduled GitHub job. Follow the README to add your keys to <code>config.js</code>.')}</div>`;
-  const n = S.notify || DEFAULT_NOTIFY(); const st = (S.server && S.server.status) || null; const links = (S.server && S.server.links) || {};
-  const tgChat = n.telegramChatId || links.telegramChatId; const stale = st && st.lastRunAt && (Date.now() - new Date(st.lastRunAt)) > 3 * 3600e3;
-  const alerts = Object.values(S.alerts || {}).sort((a, b) => b.t.localeCompare(a.t)).slice(0, 15);
-  const ev = [['newJobs', 'New jobs that match your profile', 'From the job feeds, at or above your minimum score'], ['interviews', 'Interview reminders', '24 hours and 2 hours before'], ['deadlines', 'Deadlines', 'Application deadlines and offer response dates within 2 days'], ['approvals', 'Applications waiting for approval', 'After 24 hours, and before an approval expires'], ['followups', 'Follow-up nudges', 'When an application has had no update for 10 days'], ['digest', 'Daily digest', 'One summary a day at the hour below'], ['weekly', 'Weekly report', 'Mondays, with conversion rates and skill gaps']];
-  return `<div class="card"><div class="card-h"><h2>Alerts status</h2>${st ? (stale ? '<span class="pill bad">Not running</span>' : '<span class="pill good">Running</span>') : '<span class="pill warn">Waiting for first run</span>'}<span class="sp"></span><span class="small muted">Last run: <b>${esc(st ? relTime(st.lastRunAt) : 'never')}</b>${st && st.lastDiscoveryAt ? ` · last job search ${esc(relTime(st.lastDiscoveryAt))}` : ''}</span></div>
-  ${st ? `<details class="more"><summary class="small">Technical details</summary><div class="grid g2" style="margin-top:10px"><div class="tbl-wrap"><table class="tbl"><thead><tr><th>Channel</th><th>Server</th></tr></thead><tbody>${['email', 'telegram', 'push'].map(c => `<tr><td>${{ email: 'Email (Resend)', telegram: 'Telegram bot', push: 'Browser push' }[c]}</td><td>${statusPill((st.channels || {})[c])}</td></tr>`).join('')}</tbody></table></div>
-  <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Job feed</th><th>Status</th><th class="r">New last run</th></tr></thead><tbody>${['greenhouse', 'lever', 'ashby', 'smartrecruiters', 'remotive', 'remoteok', 'adzuna'].map(c => `<tr><td>${SOURCE_NAME[c]}</td><td>${statusPill((st.sources || {})[c])}</td><td class="r num">${((st.discovered || {})[c]) ?? '—'}</td></tr>`).join('')}</tbody></table></div></div></details>
-  ${(st.errors || []).length ? `<div class="stripe bad small"><b>Recent server errors</b>${st.errors.slice(0, 3).map(e => `<div>${esc(fmtDT(e.t))}: ${esc(e.msg)}</div>`).join('')}</div>` : ''}` : `<p class="small">Alerts have not started yet. A background job checks for new jobs every 30 minutes and sends the alerts. If you run this site yourself, finish step 7 of the README (GitHub → Actions → “Career agent” → Run workflow) and this page updates within a minute. Otherwise, ask whoever runs the site.</p>`}
-  ${stale ? '<p class="small" style="color:var(--bad)">GitHub turns off scheduled jobs after 60 days without repository activity, and can delay runs when busy. Open Actions and click “Enable workflow” if you see a warning there.</p>' : ''}</div>
-  <form novalidate class="stack" style="gap:16px" data-form="notify" id="notify-form">
-  <div class="card"><div class="card-h"><h2>Where to send alerts</h2><span class="sp"></span><button class="btn sm primary" type="submit">Save</button></div>
-  <p class="small muted">Choose how you want to hear about new jobs and reminders. Tick at least one, then press Save.</p>
-  <div class="repeat"><label class="check"><input type="checkbox" name="emailOn" ${n.emailOn ? 'checked' : ''}><b>Email</b></label><label class="f"><span>Send to</span><input type="email" name="email" id="nt-email" value="${esc(n.email)}" placeholder="you@example.com"></label><p class="tiny muted">On Resend’s free plan, mail is delivered only to the address you signed up to Resend with, so use that address here.</p></div>
-  <div class="repeat"><label class="check"><input type="checkbox" name="telegramOn" ${n.telegramOn ? 'checked' : ''}><b>Telegram</b></label>
-  <div class="row">${tgChat ? `<span class="pill good">Connected</span><span class="small muted">chat ${esc(String(tgChat))}${links.telegramUser ? ' · @' + esc(links.telegramUser) : ''}</span>` : '<span class="pill">Not connected</span>'}${CONFIG.TELEGRAM_BOT_USERNAME ? `<button class="btn sm" type="button" data-act="tg-connect">${tgChat ? 'Reconnect' : 'Connect Telegram'}</button>` : '<span class="tiny muted">Telegram is not set up on this site yet. (Site owner: add TELEGRAM_BOT_USERNAME to config.js.)</span>'}</div>
-  ${n.telegramCode && !tgChat && CONFIG.TELEGRAM_BOT_USERNAME ? `<p class="small">Open <a href="https://t.me/${esc(CONFIG.TELEGRAM_BOT_USERNAME)}?start=${esc(n.telegramCode)}" target="_blank" rel="noopener noreferrer">t.me/${esc(CONFIG.TELEGRAM_BOT_USERNAME)}</a> and tap <b>Start</b>. The next server run links your chat and sends a confirmation.</p>` : ''}
-  <label class="f"><span>Or enter your chat ID manually</span><input type="text" inputmode="numeric" name="telegramChatId" id="nt-tg" value="${esc(n.telegramChatId)}" placeholder="e.g. 123456789"></label></div>
-  <div class="repeat"><label class="check"><input type="checkbox" name="pushOn" ${n.pushOn ? 'checked' : ''}><b>Browser push</b> <span class="small muted">(urgent alerts only)</span></label>
-  <div class="row" id="push-row"><span class="small muted" id="push-state">Checking this device…</span><span class="sp"></span><button class="btn sm" type="button" data-act="push-enable">Enable on this device</button><button class="btn sm" type="button" data-act="push-disable">Disable on this device</button></div>
-  ${(n.pushSubs || []).length ? `<ul class="list small">${n.pushSubs.map((p, i) => `<li><span class="pill acc nodot">${i + 1}</span><span>${esc(p.label || 'Device')} · added ${esc(fmtDate(p.at))}</span><span class="sp"></span><button class="btn sm ghost danger" type="button" data-act="push-remove" data-i="${i}">Remove</button></li>`).join('')}</ul>` : '<p class="tiny muted">No devices yet.</p>'}
-  <p class="tiny muted">On iPhone, first add this site to your Home Screen and open it from there.</p></div></div>
-  <div class="card"><h2>What to alert me about</h2><div class="stack">${ev.map(([k, l, d]) => `<label class="check" style="align-items:flex-start"><input type="checkbox" name="ev_${k}" ${n.events[k] ? 'checked' : ''}><span><b>${l}</b><br><span class="tiny muted">${d}</span></span></label>`).join('')}</div>
-  <div class="fgrid"><label class="f"><span>Only alert me about new jobs scoring at least (0–100)</span><input type="number" min="0" max="100" name="minScore" id="nt-min" value="${n.minScore}"></label><label class="f"><span>Daily digest time</span><select name="digestHour" id="nt-hour">${Array.from({ length: 24 }, (_, h) => `<option value="${h}" ${n.digestHour === h ? 'selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('')}</select></label><label class="f"><span>Time zone</span><input type="text" name="tz" id="nt-tz" value="${esc(n.tz)}"></label></div></div>
-  <div class="card"><div class="card-h"><h2>Scheduled job search</h2><p>The alert server repeats your job search every 6 hours using the choices under <a href="#preferences">What job I want</a>, adds new matches to your jobs list and flags roles that have closed.</p></div>
-  <div class="stack"><label class="check"><input type="checkbox" name="feed_ats" ${n.feeds.ats ? 'checked' : ''}><span><b>Company career pages</b> <span class="small muted">the ${boardsFor(n).length} companies on your <a href="#discover">Add more jobs</a> list</span></span></label>
-  <label class="check"><input type="checkbox" name="feed_remotive" ${n.feeds.remotive ? 'checked' : ''}><span><b>Remotive</b> <span class="small muted">remote roles open to India, checked daily</span></span></label>
-  <label class="check"><input type="checkbox" name="feed_remoteok" ${n.feeds.remoteok ? 'checked' : ''}><span><b>Remote OK</b> <span class="small muted">remote roles open to India or worldwide, checked daily</span></span></label>
-  <label class="check"><input type="checkbox" name="feed_adzuna" ${n.feeds.adzuna ? 'checked' : ''}><span><b>Adzuna</b> <span class="small muted">India-wide search (needs a free Adzuna key in GitHub secrets)</span></span></label></div>
-  <p class="small">Adzuna searches run for: ${feedQueries().length ? feedQueries().map(q => `<span class="chip">${esc(q)}</span>`).join(' ') : '<span class="muted">choose job titles and cities under What job I want first</span>'}</p>
-  <div class="row"><span class="sp"></span><button class="btn primary" type="submit">Save notification settings</button></div></div></form>
-  <div class="grid g2"><div class="card"><h2>Test your setup</h2><p class="small">Sends a test message to every channel that is switched on. It goes out on the next server run (every 30 minutes), or right away if you run the workflow manually in GitHub → Actions.</p><div class="row"><button class="btn" type="button" data-act="notify-test">Send a test alert</button>${n.testAt ? `<span class="small muted">Requested ${esc(relTime(n.testAt))}${st && st.lastTestAt && st.lastTestAt >= n.testAt ? ' · <b>sent</b>' : ' · waiting for server'}</span>` : ''}</div></div>
-  <div class="card"><div class="card-h"><h2>Recent alerts</h2><span class="sp"></span><button class="btn sm" type="button" data-act="sync-now">Check for updates</button></div>${alerts.length ? `<ul class="list small">${alerts.map(a => `<li><span class="tiny muted num" style="min-width:84px">${fmtDT(a.t)}</span><span><b>${esc(a.title)}</b>${a.body ? ' — ' + esc(a.body) : ''}${a.jobId && S.jobs[a.jobId] ? ` · <a href="#job-${a.jobId}">Open</a>` : ''}<br><span class="tiny muted">${esc((a.channels || []).join(', ') || 'in-app only')}</span></span></li>`).join('')}</ul>` : '<p class="muted small">No alerts yet.</p>'}</div></div>`;
-};
-async function refreshPushState() {
-  const el = $('#push-state'); if (!el) return;
-  if (!Push.supported()) { el.textContent = /iPhone|iPad/.test(navigator.userAgent) ? 'Add this site to your Home Screen to enable push on iPhone.' : 'Push isn’t supported in this browser.'; return; }
-  const sub = await Push.current(); const perm = Notification.permission;
-  el.textContent = sub && (S.notify.pushSubs || []).some(p => p.endpoint === sub.endpoint) ? `This device (${deviceLabel()}) receives push alerts.` : perm === 'denied' ? 'Notifications are blocked for this site in this browser.' : `This device (${deviceLabel()}) is not subscribed.`;
-}
-FORM.notify = f => {
-  const fd = new FormData(f); const g = k => String(fd.get(k) ?? '').trim(); const n = S.notify || DEFAULT_NOTIFY();
-  n.emailOn = fd.get('emailOn') === 'on'; n.email = g('email'); n.telegramOn = fd.get('telegramOn') === 'on'; n.telegramChatId = g('telegramChatId').replace(/[^\d-]/g, ''); n.pushOn = fd.get('pushOn') === 'on';
-  Object.keys(n.events).forEach(k => n.events[k] = fd.get('ev_' + k) === 'on');
-  n.minScore = clamp(+g('minScore') || 70); n.digestHour = clamp(+g('digestHour') || 0, 0, 23); n.tz = g('tz') || 'Asia/Kolkata';
-  try { new Intl.DateTimeFormat('en', { timeZone: n.tz }); } catch (e) { return toast('Unknown time zone. Use a name like Asia/Kolkata.', 'bad'); }
-  n.feeds = { adzuna: fd.get('feed_adzuna') === 'on', remotive: fd.get('feed_remotive') === 'on', remoteok: fd.get('feed_remoteok') === 'on', ats: fd.get('feed_ats') === 'on' };
-  if (n.emailOn && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(n.email)) return toast('Enter a valid email address for email alerts.', 'bad');
-  S.notify = n; save.notify(); logAgent('Notification Agent', 'Updated notification settings', `email ${n.emailOn ? 'on' : 'off'}, telegram ${n.telegramOn ? 'on' : 'off'}, push ${n.pushOn ? 'on' : 'off'}`); toast('Notification settings saved.'); render();
-};
-ACT['tg-connect'] = () => { const n = S.notify; n.telegramCode = Math.random().toString(36).slice(2, 10); n.telegramOn = true; save.notify(); render(); window.open(`https://t.me/${CONFIG.TELEGRAM_BOT_USERNAME}?start=${n.telegramCode}`, '_blank', 'noopener'); };
-ACT['push-enable'] = async () => { try { await Push.enable(); toast('Push notifications are on for this device.'); } catch (e) { toast(e.message || String(e), 'bad'); } render(); };
-ACT['push-disable'] = async () => { await Push.disable(); toast('Push turned off for this device.'); render(); };
-ACT['push-remove'] = el => { S.notify.pushSubs.splice(+el.dataset.i, 1); save.notify(); render(); };
-ACT['notify-test'] = () => { S.notify.testAt = nowISO(); save.notify(); toast('Test requested. It arrives on the next server run.'); render(); };
-ACT['sync-now'] = async () => { const n = await Store.sync(); toast(n ? `Updated ${n} item${n > 1 ? 's' : ''}.` : 'Everything is up to date.'); render(); };
-
-/* ---------- Render hooks ---------- */
-const _render = render;
-render = function () {
-  if (S.mode === 'auth') { const fresh = _lastView !== 'auth'; $('#app').innerHTML = V.auth(); _lastView = 'auth'; Motion.after(fresh); return; }
-  _render();
-  if (route().view === 'alerts') refreshPushState();
-};
 /* ============ Boot ============ */
 window.addEventListener('hashchange', () => {
   const r = route();
   if (r.view === 'job' && S.jobs[r.id] && S.jobs[r.id].fresh) { S.jobs[r.id].fresh = false; save.job(S.jobs[r.id]); }
 });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { Idle.touch(); Store.sync(); } });
-setInterval(() => { if (document.visibilityState === 'visible') Store.sync(); }, 120000);
-// Activity that keeps you signed in (see Idle in 05-site.js); an hourly check covers tabs left open and untouched.
-['pointerdown', 'keydown', 'wheel', 'touchstart', 'scroll'].forEach(t => window.addEventListener(t, () => Idle.touch(), { capture: true, passive: true }));
-setInterval(() => Idle.check(), 3600e3);
 window.addEventListener('beforeunload', e => { if (Store.pending()) { e.preventDefault(); e.returnValue = ''; } });
 
 async function boot() {
   render();
   registerSW();
-  const qs = new URLSearchParams(location.search); const hs = new URLSearchParams(location.hash.replace(/^#/, ''));
-  const urlErr = qs.get('error_description') || hs.get('error_description');
-  // Decided before the client starts, so its own start-up token refresh can't count as activity.
-  const idleOut = CLOUD && storedSession() && Idle.expired();
-  if (!idleOut && !storedSession()) Idle.reset();
-  if (CLOUD) {
-    try {
-      await lib('supabase');
-      CAP.sb = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY, { auth: { flowType: 'pkce', persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
-      CAP.sb.auth.onAuthStateChange((event, session) => {
-        setTimeout(() => {
-          if (event === 'PASSWORD_RECOVERY') { S.session = session; S.mode = 'auth'; S.ui.auth = { mode: 'newpass', msg: 'Choose a new password for your account.', err: '' }; render(); }
-          else if (event === 'SIGNED_IN' && session && S.mode === 'auth' && S.ui.auth.mode !== 'newpass') afterLogin(session);
-          else if (event === 'TOKEN_REFRESHED' && session) S.session = session;
-          else if (event === 'SIGNED_OUT' && S.mode === 'cloud') { Idle.reset(); S.session = null; S.uid = null; Store.apply({}); S.realMode = 'signedout'; goAuth(); }
-        }, 0);
-      });
-      if (idleOut) { Idle.reset(); await endLocalSession(); }
-    } catch (e) { console.warn(e); S.loadNote = 'Could not load the sign-in library. Check your internet connection and reload.'; }
-  }
-  try { await Store.init(); } catch (e) { console.warn('auth init', e); S.realMode = CAP.sb ? 'signedout' : 'local'; }
-  if (qs.has('code') || qs.has('error') || qs.has('error_description') || hs.has('error_description')) history.replaceState(null, '', location.pathname + (hs.has('error_description') ? '' : location.hash));
-  if (S.mode === 'auth' && S.ui.auth.mode === 'newpass') return render();
-  if (S.realMode === 'signedout') {
-    const linkErr = urlErr ? (/expired|invalid/i.test(urlErr) ? 'That email link has expired or was already used. Sign in with your password or request a new link.' : urlErr) : '';
-    const netErr = Store.offline ? 'Can’t reach the server right now. You are still signed in on this device: check your connection, then reload the page.' : '';
-    // Someone who has never signed in on this browser is most likely new, so the page opens on "Create your account".
-    const firstVisit = !lsGet(SEEN_KEY) && !idleOut && !qs.has('code') && !urlErr && !netErr;
-    S.mode = 'auth'; S.ui.auth = { mode: firstVisit ? 'signup' : 'signin', msg: idleOut ? IDLE_MSG : qs.has('code') && !urlErr ? 'Your email is confirmed. Sign in to continue.' : '', err: linkErr || netErr };
-    return render();
-  }
-  if (S.realMode === 'cloud') return afterLogin(S.session);
+  try { await Store.init(); } catch (e) { console.warn('storage init', e); S.realMode = 'memory'; }
   await loadAndEnter();
 }
 boot();

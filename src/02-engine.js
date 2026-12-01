@@ -360,7 +360,6 @@ function prefAmbiguities(p) {
 const PLATFORMS = [
   { id: 'boards', name: 'Company career pages', status: 'Connected', note: 'Greenhouse, Lever, Ashby and SmartRecruiters publish each company’s open roles through a public API. Searched live from your browser; every job links to the employer’s own application page.' },
   { id: 'remote', name: 'Remotive and Remote OK', status: 'Connected', note: 'Public remote-job APIs. Only roles open to India or worldwide are kept; each links back to the original listing.' },
-  { id: 'adzuna', name: 'Adzuna', status: 'Limited', note: 'India-wide search through the scheduled server job. Needs your free Adzuna key in GitHub secrets (README).' },
   { id: 'linkedin', name: 'LinkedIn', status: 'Manual', note: 'LinkedIn prohibits unauthorized scraping and automated applications. Open the search, then import jobs by link and description.' },
   { id: 'naukri', name: 'Naukri', status: 'Manual', note: 'No public API for individual job seekers. Use the search link, then import.' },
   { id: 'indeed', name: 'Indeed', status: 'Manual', note: 'Partner APIs are for employers and ATS vendors. Search, then import.' },

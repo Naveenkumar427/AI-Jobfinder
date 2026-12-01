@@ -17,145 +17,83 @@ Theme.apply(lsGet('aca:theme') || 'auto');
 
 
 /* ============ Site configuration (edit config.js) ============ */
-const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '', VAPID_PUBLIC_KEY: '', TELEGRAM_BOT_USERNAME: '', APP_NAME: 'AI Career Agent' }, window.APP_CONFIG || {});
-const CLOUD = !!(CONFIG.SUPABASE_URL && CONFIG.SUPABASE_ANON_KEY && !/YOUR[-_]/i.test(CONFIG.SUPABASE_ANON_KEY));
-const SITE_URL = location.origin + location.pathname;
+const CONFIG = Object.assign({ APP_NAME: 'AI Career Agent' }, window.APP_CONFIG || {});
 
 /* ============ Capabilities ============ */
-const CAP = { sb: null, toolsOK: false, sampleOK: true };
+const CAP = { toolsOK: false, sampleOK: true };
 
 /* ============ App state ============ */
 const DEFAULT_SETTINGS = {
   weights: { ...DEFAULT_WEIGHTS }, theme: undefined, cloudPublic: false, cloudPersonal: 'ask', approvalDays: 7, autoShortlist: 70,
   aiKey: '', aiModel: 'gemini-2.5-flash',
 };
+// Which job sources the search reads (the name is kept so data saved by earlier versions still loads).
 const DEFAULT_NOTIFY = () => ({
-  email: '', emailOn: false, telegramOn: false, telegramChatId: '', telegramCode: '', pushOn: true, pushSubs: [],
-  events: { newJobs: true, interviews: true, deadlines: true, approvals: true, followups: true, digest: true, weekly: true },
-  minScore: 70, digestHour: 9, tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Kolkata'),
-  feeds: { adzuna: true, remotive: true, remoteok: true, ats: true }, companies: { greenhouse: '', lever: '', ashby: '', smartrecruiters: '' }, boardsOff: [], useDirectory: true, testAt: null,
+  feeds: { remotive: true, remoteok: true, ats: true }, companies: { greenhouse: '', lever: '', ashby: '', smartrecruiters: '' }, boardsOff: [], useDirectory: true, testAt: null,
 });
 const S = {
-  mode: 'loading', // cloud | local | memory | auth
-  realMode: null, uid: null, session: null, loadNote: '',
+  mode: 'loading', // local | memory | error
+  realMode: null, loadNote: '',
   profile: null, prefs: null, settings: clone(DEFAULT_SETTINGS), meta: {}, notify: null,
-  jobs: {}, versions: {}, resumes: {}, alerts: {}, server: {},
+  jobs: {}, versions: {}, resumes: {},
   logs: [], notifs: [], chat: [], reports: [],
-  ui: { tab: {}, filter: { minScore: 0, status: 'open', q: '', sort: 'score' }, notifOpen: false, draft: null, prefDraft: null, auth: { mode: 'signin', msg: '', err: '' } },
+  ui: { tab: {}, filter: { minScore: 0, status: 'open', q: '', sort: 'score' }, notifOpen: false, draft: null, prefDraft: null },
 };
 const SINGLES = ['profile', 'prefs', 'settings', 'meta', 'logs', 'notifs', 'chat', 'reports', 'notify'];
-const COLLS = ['jobs', 'versions', 'resumes', 'alerts'];
+const COLLS = ['jobs', 'versions', 'resumes'];
 const withTimeout = (p, ms, code = 'timeout') => { let t; return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej({ code, message: 'Timed out' }), ms); })]).finally(() => clearTimeout(t)); };
 
-/* ============ Storage: Supabase cloud database (or this browser when not configured) ============ */
+/* ============ Storage: this browser (localStorage). Download my data / Restore from a backup move it between devices. ============ */
 const Store = {
-  w: {}, lastSync: null, syncing: false, offline: false, frozen: false, // frozen: saving is switched off while an account is being deleted
+  w: {},
   async init() {
-    if (CLOUD && CAP.sb) {
-      const { data, error } = await CAP.sb.auth.getSession();
-      S.session = data.session || null;
-      // A network failure while refreshing keeps the saved session, so say "offline" rather than "signed out".
-      this.offline = !S.session && !!error && /fetch|network|retryable/i.test(`${error.name} ${error.message}`) && storedSession();
-      if (S.session) { S.uid = S.session.user.id; S.realMode = 'cloud'; } else S.realMode = 'signedout';
-    } else if (lsSet('aca:probe', '1')) { lsDel('aca:probe'); S.realMode = 'local'; }
+    if (lsSet('aca:probe', '1')) { lsDel('aca:probe'); S.realMode = 'local'; }
     else S.realMode = 'memory';
-  },
-  async fetchRows(since) {
-    const all = []; let from = 0;
-    for (;;) {
-      let q = CAP.sb.from('docs').select('kind,id,data,updated_at').order('updated_at', { ascending: true }).range(from, from + 999);
-      if (since) q = q.gt('updated_at', since);
-      const { data, error } = await q; if (error) throw error;
-      all.push(...data); if (data.length < 1000) break; from += 1000;
-    }
-    return all;
-  },
-  absorb(rows, target) {
-    for (const r of rows) {
-      if (COLLS.includes(r.kind)) (target[r.kind] = target[r.kind] || {})[r.id] = r.data;
-      else if (r.kind === 'server') (target.server = target.server || {})[r.id] = r.data;
-      else if (SINGLES.includes(r.kind)) target[r.kind] = r.data;
-      if (!this.lastSync || r.updated_at > this.lastSync) this.lastSync = r.updated_at;
-    }
   },
   async load() {
     const target = {};
-    if (S.realMode === 'cloud') { this.lastSync = null; this.absorb(await withTimeout(this.fetchRows(), 20000), target); }
-    else if (S.realMode === 'local') {
+    if (S.realMode === 'local') {
       SINGLES.forEach(n => { const v = lsGet('aca:' + n); if (v) try { target[n] = JSON.parse(v); } catch (e) { } });
       COLLS.forEach(c => { target[c] = {}; });
-      lsKeys().forEach(k => { const m = k.match(/^aca:(jobs|versions|resumes|alerts)\/(.+)$/); if (m) try { target[m[1]][m[2]] = JSON.parse(lsGet(k)); } catch (e) { } });
+      lsKeys().forEach(k => { const m = k.match(/^aca:(jobs|versions|resumes)\/(.+)$/); if (m) try { target[m[1]][m[2]] = JSON.parse(lsGet(k)); } catch (e) { } });
     }
     return target;
   },
   applySingle(kind, d) {
     if (kind === 'settings') { S.settings = Object.assign(clone(DEFAULT_SETTINGS), d || {}); S.settings.weights = Object.assign({ ...DEFAULT_WEIGHTS }, (d || {}).weights || {}); }
-    else if (kind === 'notify') S.notify = d ? Object.assign(DEFAULT_NOTIFY(), d, { events: Object.assign(DEFAULT_NOTIFY().events, d.events || {}), feeds: Object.assign(DEFAULT_NOTIFY().feeds, d.feeds || {}), companies: Object.assign(DEFAULT_NOTIFY().companies, d.companies || {}) }) : null;
+    else if (kind === 'notify') S.notify = d ? Object.assign(DEFAULT_NOTIFY(), d, { feeds: Object.assign(DEFAULT_NOTIFY().feeds, d.feeds || {}), companies: Object.assign(DEFAULT_NOTIFY().companies, d.companies || {}) }) : null;
     else if (['logs', 'notifs', 'chat', 'reports'].includes(kind)) S[kind] = (d && d.items) || [];
     else S[kind] = d || (kind === 'meta' ? {} : null);
   },
   apply(t) {
     SINGLES.forEach(k => this.applySingle(k, t[k]));
-    S.jobs = t.jobs || {}; S.versions = t.versions || {}; S.resumes = t.resumes || {}; S.alerts = t.alerts || {}; S.server = t.server || {};
+    S.jobs = t.jobs || {}; S.versions = t.versions || {}; S.resumes = t.resumes || {};
   },
   put(key, data) {
-    if (!['cloud', 'local'].includes(S.mode)) return;
+    if (S.mode !== 'local') return;
     const st = this.w[key] || (this.w[key] = { busy: false, next: undefined });
     st.next = data === null ? null : clone(data);
-    if (!st.busy && !this.frozen) this._flush(key);   // while frozen the change is kept, and thaw() sends it
+    if (!st.busy) this._flush(key);
   },
-  dirty(key) { const st = this.w[key]; return !!(st && (st.busy || st.next !== undefined)); },
   async _flush(key) {
     const st = this.w[key]; st.busy = true;
-    while (st.next !== undefined && !this.frozen) {
+    while (st.next !== undefined) {
       const d = st.next; st.next = undefined;
       try { await this._write(key, d); }
       catch (e) {
-        const msg = String((e && (e.message || e.code)) || e);
-        if (/fetch|network|timeout/i.test(msg)) { await sleep(800 + Math.random() * 1200); try { await this._write(key, d); continue; } catch (e2) { e = e2; } }
         console.warn('save failed', key, e);
-        if (e && (e.code === '23503' || /violates foreign key/i.test(String(e.message || '')))) { if (typeof accountGone === 'function') accountGone(); break; }   // the database no longer has this account: it was deleted, probably on another device
-        if (/JWT|expired|401/i.test(msg)) toast('Your session expired. Sign in again to keep saving.', 'bad');
-        else if (e && e.code === 'quota_exceeded') toast('Browser storage is full. Delete old jobs or tailored resumes you no longer need.', 'bad');
-        else toast('A change could not be saved (' + msg.slice(0, 80) + '). Check your connection.', 'bad');
+        if (e && e.code === 'quota_exceeded') toast('Browser storage is full. Delete old jobs or tailored resumes you no longer need.', 'bad');
+        else toast('A change could not be saved (' + String((e && (e.message || e.code)) || e).slice(0, 80) + ').', 'bad');
       }
     }
     st.busy = false;
   },
   async _write(key, d) {
-    const [kind, id = 'main'] = key.split('/');
-    if (S.realMode === 'cloud') {
-      const r = d === null ? await CAP.sb.from('docs').delete().match({ kind, id }) : await CAP.sb.from('docs').upsert({ user_id: S.uid, kind, id, data: d }, { onConflict: 'user_id,kind,id' });
-      if (r.error) throw r.error;
-    } else if (S.realMode === 'local') { if (d === null) lsDel('aca:' + key); else if (!lsSet('aca:' + key, JSON.stringify(d))) throw { code: 'quota_exceeded' }; }
+    if (S.realMode !== 'local') return;
+    if (d === null) lsDel('aca:' + key); else if (!lsSet('aca:' + key, JSON.stringify(d))) throw { code: 'quota_exceeded' };
   },
   pending() { return Object.values(this.w).some(s => s.busy || s.next !== undefined); },
-  /** Switch saving back on and send anything that was held back. */
-  thaw() { this.frozen = false; Object.keys(this.w).forEach(k => { const s = this.w[k]; if (s.next !== undefined && !s.busy) this._flush(k); }); },
-  async deleteAll() {
-    if (S.realMode === 'cloud') { const { error } = await CAP.sb.from('docs').delete().eq('user_id', S.uid); if (error) throw error; }
-    else lsKeys().filter(k => k.startsWith('aca:') && k !== 'aca:theme').forEach(lsDel);
-  },
-  /** Pull rows changed by the server worker or another device since the last sync. */
-  async sync() {
-    if (S.mode !== 'cloud' || this.syncing) return 0;
-    this.syncing = true; let changed = 0; const fresh = [];
-    try {
-      const rows = await this.fetchRows(this.lastSync);
-      for (const r of rows) {
-        if (!this.lastSync || r.updated_at > this.lastSync) this.lastSync = r.updated_at;
-        const key = COLLS.includes(r.kind) ? r.kind + '/' + r.id : r.kind;
-        if (this.dirty(key)) continue;
-        if (COLLS.includes(r.kind)) { const cur = S[r.kind][r.id]; if (stableStringify(cur) !== stableStringify(r.data)) { if (r.kind === 'alerts' && !cur) fresh.push(r.data); S[r.kind][r.id] = r.data; changed++; } }
-        else if (r.kind === 'server') { S.server[r.id] = r.data; changed++; }
-        else if (SINGLES.includes(r.kind)) { this.applySingle(r.kind, r.data); changed++; }
-      }
-    } catch (e) { console.warn('sync failed', e); }
-    finally { this.syncing = false; }
-    fresh.sort((a, b) => a.t.localeCompare(b.t)).slice(-3).forEach(a => toast(a.title + (a.body ? ' — ' + a.body.slice(0, 80) : '')));
-    if (changed) { if (typeof pruneDeadPush === 'function') pruneDeadPush(); renderSoon(); }
-    return changed;
-  },
+  async deleteAll() { lsKeys().filter(k => k.startsWith('aca:') && k !== 'aca:theme').forEach(lsDel); },
 };
 const save = {
   profile: () => Store.put('profile', S.profile || {}),
@@ -170,7 +108,6 @@ const save = {
   job: j => { j.updatedAt = nowISO(); Store.put('jobs/' + j.id, j); },
   version: v => Store.put('versions/' + v.id, v),
   resume: r => Store.put('resumes/' + r.id, r),
-  alert: a => Store.put('alerts/' + a.id, a),
 };
 /** Re-render unless the user is typing in a field; then wait until they leave it. */
 let _renderWait = false;
@@ -194,7 +131,6 @@ function notify(type, message, jobId = null) {
 
 /* ============ Library loader (lazy) ============ */
 const LIBS = {
-  supabase: ['https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js'],
   pdfjs: ['https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js', 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js'],
   mammoth: ['https://cdn.jsdelivr.net/npm/mammoth@1.6.0/mammoth.browser.min.js'],
   jszip: ['https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js'],

@@ -343,7 +343,7 @@ const ACT = {};
 ACT.menu = () => $('#rail').classList.toggle('open');
 ACT.theme = el => { const t = el.dataset.theme; S.settings.theme = t; lsSet('aca:theme', t); Theme.apply(t); save.settings(); render(); };
 ACT.notifs = () => { S.ui.notifOpen = !S.ui.notifOpen; render(); };
-ACT['notifs-read'] = () => { S.notifs.forEach(n => n.read = true); save.notifs(); Object.values(S.alerts || {}).filter(a => !a.read).forEach(a => { a.read = true; save.alert(a); }); S.ui.notifOpen = false; render(); };
+ACT['notifs-read'] = () => { S.notifs.forEach(n => n.read = true); save.notifs(); S.ui.notifOpen = false; render(); };
 ACT['modal-bg'] = () => { if (!$('.overlay-busy')) closeModal(false); };
 ACT['dlg-yes'] = () => { const i = $('#dlg-input'); closeModal(i ? i.value : true); };
 ACT['dlg-no'] = () => closeModal(false);
@@ -525,19 +525,42 @@ ACT['report-copy'] = el => copyText(S.reports.find(x => x.id === el.dataset.id).
 ACT['tracker-mode'] = el => { S.ui.trackerMode = el.dataset.mode; render(); };
 ACT['weights-reset'] = () => { S.settings.weights = { ...DEFAULT_WEIGHTS }; save.settings(); rescoreAll(); toast('Weights reset to 30/20/10/15/10/10/5.'); render(); };
 ACT.export = async () => {
-  await Store.sync();   // the freshest copy, including whatever the server job added since you last looked
-  const alertSettings = S.notify ? { ...S.notify, pushSubs: (S.notify.pushSubs || []).map(p => ({ label: p.label, addedAt: p.at })) } : null;   // device keys are of no use to you, so they stay out
   const data = {
-    exportedAt: nowISO(), account: (S.session && S.session.user.email) || null, profile: S.profile, preferences: S.prefs,
-    settings: { ...S.settings, aiKey: S.settings.aiKey ? '(saved on the site, not included in this file)' : '' }, alertSettings,
+    app: 'ai-career-agent', exportedAt: nowISO(), profile: S.profile, preferences: S.prefs,
+    settings: { ...S.settings, aiKey: S.settings.aiKey ? '(saved on the site, not included in this file)' : '' }, sourceSettings: S.notify,
     jobs: Object.values(S.jobs), resumeVersions: Object.values(S.versions), originalResumes: Object.values(S.resumes),
-    activity: S.logs, reports: S.reports, chat: S.chat, notifications: S.notifs, serverAlerts: Object.values(S.alerts || {}),
+    activity: S.logs, reports: S.reports, chat: S.chat, notifications: S.notifs,
     lastSearch: (S.meta && S.meta.search) || null, offerAnalysis: (S.meta && S.meta.offerAnalysis) || null,
   };
   await offerDownload(`ai-career-agent-export-${nowISO().slice(0, 10)}.json`, JSON.stringify(data, null, 2));
 };
+/** Restore a file made by "Download my data". It replaces what this browser holds; the AI key saved here is kept. */
+async function restoreBackup(file) {
+  let d;
+  try { d = JSON.parse(await file.text()); } catch (e) { return toast('That file is not a backup from this site (it is not valid JSON).', 'bad'); }
+  if (!d || typeof d !== 'object' || !('exportedAt' in d) || !Array.isArray(d.jobs)) return toast('That file is not a backup from this site. Use a file saved with “Download my data”.', 'bad');
+  if (S.mode !== 'local') return toast('This browser does not allow saving, so the backup cannot be restored here.', 'bad');
+  const has = Object.keys(S.jobs).length || S.profile;
+  const ok = await confirmDialog({ title: 'Restore this backup?', body: `<p>The backup from <b>${esc(fmtDT(d.exportedAt))}</b> has ${(d.jobs || []).length} jobs and ${(d.originalResumes || []).length} resume(s).</p>${has ? '<p>It <b>replaces</b> everything in this browser now. Download your current data first if you might need it.</p>' : ''}`, ok: 'Restore backup', cancel: 'Cancel', danger: !!has });
+  if (!ok) return;
+  const byId = list => Object.fromEntries((Array.isArray(list) ? list : []).filter(x => x && x.id).map(x => [x.id, x]));
+  const aiKey = S.settings.aiKey;
+  await Store.deleteAll();
+  const settings = Object.assign({}, d.settings || {}, { aiKey }); if (S.settings.theme) settings.theme = S.settings.theme;
+  Store.apply({
+    profile: d.profile || null, prefs: d.preferences || null, settings, notify: d.sourceSettings || d.alertSettings || null,
+    meta: { ...(d.lastSearch ? { search: d.lastSearch } : {}), ...(d.offerAnalysis ? { offerAnalysis: d.offerAnalysis } : {}) },
+    logs: { items: d.activity || [] }, notifs: { items: d.notifications || [] }, chat: { items: d.chat || [] }, reports: { items: d.reports || [] },
+    jobs: byId(d.jobs), versions: byId(d.resumeVersions), resumes: byId(d.originalResumes),
+  });
+  ['profile', 'prefs', 'settings', 'meta', 'logs', 'notifs', 'chat', 'reports'].forEach(k => save[k]());
+  if (S.notify) save.notify();
+  Object.values(S.jobs).forEach(j => Store.put('jobs/' + j.id, j)); Object.values(S.versions).forEach(save.version); Object.values(S.resumes).forEach(save.resume);
+  logAgent('Data', 'Restored a backup', `from ${d.exportedAt}`);
+  toast(`Backup restored: ${Object.keys(S.jobs).length} jobs.`); go('dashboard'); render();
+}
 ACT['delete-all'] = async () => {
-  const v = await confirmDialog({ title: 'Delete all your data?', body: `<p>Your profile, original resumes, every job, tailored resume, application, analysis, chat and activity entry are permanently deleted. This cannot be undone.</p>${S.mode === 'cloud' ? '<p class="small muted">Your account stays, so you can start again with a new resume.</p>' : ''}`, ok: 'Delete my data', cancel: 'Keep my data', danger: true, input: { label: 'To confirm, type DELETE', placeholder: 'DELETE', match: 'DELETE' } });
+  const v = await confirmDialog({ title: 'Delete all your data?', body: `<p>Your profile, original resumes, every job, tailored resume, application, analysis, chat and activity entry are permanently deleted. This cannot be undone.</p>`, ok: 'Delete my data', cancel: 'Keep my data', danger: true, input: { label: 'To confirm, type DELETE', placeholder: 'DELETE', match: 'DELETE' } });
   if (String(v).trim().toUpperCase() !== 'DELETE') return;
   try { await Store.deleteAll(); } catch (e) { return toast('Delete failed: ' + (e.message || e), 'bad'); }
   const th = S.settings.theme; Store.apply({}); S.settings.theme = th; toast('All your data was deleted.'); go('dashboard');
@@ -654,6 +677,7 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
   if (e.target.id === 'resume-file' && e.target.files && e.target.files[0]) { const file = e.target.files[0]; e.target.value = ''; handleResumeFile(file); }
+  if (e.target.id === 'backup-file' && e.target.files && e.target.files[0]) { const file = e.target.files[0]; e.target.value = ''; restoreBackup(file); }
   if (e.target.id === 'st-to') { const v = e.target.value; const s = (id, on) => { const el = $(id); if (el) el.hidden = !on; }; s('#st-iv', v === 'InterviewScheduled'); s('#st-rej', v === 'EmployerRejected'); s('#st-offer', v === 'OfferReceived'); }
 });
 document.addEventListener('dragover', e => { const d = e.target.closest && e.target.closest('#drop'); if (d) { e.preventDefault(); d.classList.add('over'); } });

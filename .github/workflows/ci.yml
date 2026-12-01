@@ -1,0 +1,47 @@
+name: CI
+
+# Builds the site and runs the tests on every push and pull request.
+# The site itself is static: GitHub Pages serves index.html from the main branch, with no server or database.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build
+        run: bash tools/build.sh
+
+      - name: index.html is up to date with src/
+        run: |
+          if ! git diff --quiet -- index.html; then
+            echo "::error file=index.html::index.html is out of date. Run 'bash tools/build.sh' and commit the result."
+            git diff --stat -- index.html
+            exit 1
+          fi
+
+      - name: Engine tests
+        run: node dev/test-engine.mjs
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Browser tests
+        run: |
+          pip install --quiet playwright
+          node dev/mock-server.mjs > mock.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:8080/ > /dev/null && break; sleep 1; done
+          PYTHONIOENCODING=utf-8 python dev/test_site.py

@@ -1,7 +1,7 @@
-// Unit tests for the shared engine (worker/engine.mjs): title, seniority and location filters, posting extraction and scoring.
+// Unit tests for the shared engine (dev/engine.mjs): title, seniority and location filters, posting extraction and scoring.
 // No network and no mock server needed:  node dev/test-engine.mjs   (run `bash tools/build.sh` first)
 globalThis.S = { jobs: {}, versions: {}, resumes: {}, settings: {} };
-const E = await import('../worker/engine.mjs');
+const E = await import('./engine.mjs');
 const results = []; const check = (name, ok, detail = '') => { results.push([name, !!ok]); console.log((ok ? 'PASS ' : 'FAIL ') + name + (ok ? '' : '  -> ' + JSON.stringify(detail).slice(0, 400))); };
 const all = (fn, cases) => { const bad = cases.filter(([input, want]) => fn(input) !== want).map(([input, want]) => `${JSON.stringify(input)} → ${fn(input)} (want ${want})`); return [bad.length === 0, bad]; };
 

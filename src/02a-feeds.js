@@ -1,5 +1,5 @@
 /* ============ Live job feeds ============
-   Shared by the website (search runs in your browser) and the scheduled server job.
+   Runs in the browser; the same code is built into dev/engine.mjs for the Node tests.
    Every source here is a public job-board API that lists only roles that are open right now,
    and each job keeps the employer's own application link. Nothing is scraped. */
 const FEED_API = {
