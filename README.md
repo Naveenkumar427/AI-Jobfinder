@@ -8,13 +8,13 @@ There is no sample data: the site starts empty and fills with real openings as s
 
 | Piece | Free service | What it does |
 |---|---|---|
-| Website | **GitHub Pages** | Hosts the site at **https://gjayakesh.github.io/AI-job-finder/**. Installable on your phone. |
+| Website | **GitHub Pages** | Hosts the site at **https://naveenkumar427.github.io/AI-Jobfinder/**. Installable on your phone. |
 | Your data | **Your browser** (localStorage) | Profile, resumes, jobs and applications stay on your device. **Download my data** / **Restore from a backup** move them to another device. |
 | Checks | **GitHub Actions** | Builds the site and runs the tests on every push (`.github/workflows/ci.yml`). |
 | Job search | **Greenhouse**, **Lever**, **Ashby**, **SmartRecruiters** career boards, **Remotive** and **Remote OK** | Public job APIs that list only open roles, read straight from your browser. LinkedIn/Naukri are never scraped. |
 | AI (optional) | **Google Gemini** free tier | AI-written tailoring and analyses. Without it, the built-in local engine does everything. |
 
-**Live site: https://gjayakesh.github.io/AI-job-finder/** (code: https://github.com/gjayakesh/AI-job-finder)
+**Live site: https://naveenkumar427.github.io/AI-Jobfinder/** (code: https://github.com/Naveenkumar427/AI-Jobfinder)
 
 ## How the site is organised
 
